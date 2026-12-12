@@ -1,0 +1,16 @@
+# Datos personales y cookies: nunca subir
+accounts.json
+accounts.json.bak
+*.bak
+
+# Distribución
+*.zip
+
+# Sistema
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Logs y temporales
+*.log
+*.tmp
