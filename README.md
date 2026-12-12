@@ -6,6 +6,8 @@
 
 Utilidad para **Windows** que abre **varios clientes de Roblox a la vez** (multi-instancia) y guarda tus cuentas para abrirlas con un clic, sin escribir la contraseña en cada ventana. Es un pequeño *multi-instance account manager / launcher* hecho en **PowerShell + WinForms**, sin instalador, sin drivers y sin modificar los archivos de Roblox.
 
+![Captura de la interfaz de Roblox Multi-Instancia](captura.png)
+
 > **Proyecto no oficial.** No está afiliado ni respaldado por Roblox Corporation.
 > Usa solo cuentas propias. Guardar cookies y abrir varias instancias puede ir contra los Términos de Uso de Roblox; úsalo bajo tu responsabilidad. No compartas cookies con nadie.
 
