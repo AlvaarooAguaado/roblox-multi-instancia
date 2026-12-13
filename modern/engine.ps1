@@ -1,7 +1,7 @@
 ﻿#requires -version 5.1
 <#
-    Motor de Roblox Multi-Instancia 2.1
-    -----------------------------------
+    Motor de Roblox Multi-Instancia 2.1.1
+    -------------------------------------
     Aquí viven la tienda cifrada, las llamadas a Roblox, el lanzador de
     clientes y los trabajos en segundo plano. La interfaz web nunca recibe
     las cookies: solo habla con RobloxMulti.ps1 en 127.0.0.1.
@@ -210,7 +210,7 @@ namespace RobloxMulti
 # ---------------------------------------------------------------- constantes
 
 $script:AppName = 'Roblox Multi-Instancia'
-$script:AppVersion = '2.1.0'
+$script:AppVersion = '2.1.1'
 $script:DryRun = ($env:ROBLOXMULTI_DRY_RUN -eq '1')
 
 if ($env:ROBLOXMULTI_STORE) {
@@ -753,6 +753,37 @@ function Test-NewRobloxProcess {
     return $false
 }
 
+function Wait-SingletonRelease {
+    param(
+        [int]$TimeoutSeconds = 10,
+        [int]$PollMilliseconds = 300,
+        [int]$SettleMilliseconds = 700
+    )
+    # El cliente tarda en crear ROBLOX_singletonMutex/Event. Si se liberan
+    # antes de que existan, la siguiente cuenta se queda bloqueada y una de
+    # las dos ventanas no llega a abrirse. Esperamos a que aparezcan.
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $released = 0
+
+    while ((Get-Date) -lt $deadline) {
+        $closed = Close-SingletonMutex
+        if ($closed -gt 0) {
+            $released += $closed
+            # Algunos clientes crean el mutex y el evento por separado.
+            Start-Sleep -Milliseconds $SettleMilliseconds
+            $extra = Close-SingletonMutex
+            if ($extra -gt 0) {
+                $released += $extra
+                continue
+            }
+            break
+        }
+        Start-Sleep -Milliseconds $PollMilliseconds
+    }
+
+    return $released
+}
+
 function Invoke-WorkerAccounts {
     param($Job)
 
@@ -809,10 +840,9 @@ function Invoke-WorkerAccounts {
             Add-WorkerLine ('Obteniendo ticket para {0}...' -f $name)
             $ticket = Get-RobloxAuthTicket -Cookie $item.Cookie
 
-            if ($index -gt 1 -or -not $closeOthers) {
-                $handles = Close-SingletonMutex
-                if ($handles -gt 0) { Add-WorkerLine ('Bloqueo de instancia liberado ({0} handle(s)).' -f $handles) }
-            }
+            # Libera los bloqueos de los clientes que ya estuvieran abiertos.
+            $handles = Close-SingletonMutex
+            if ($handles -gt 0) { Add-WorkerLine ('Bloqueo de instancia liberado ({0} handle(s)).' -f $handles) }
 
             if ($script:DryRun) {
                 Start-Sleep -Milliseconds 500
@@ -838,6 +868,15 @@ function Invoke-WorkerAccounts {
                 }
                 else {
                     Add-WorkerLine ('No detecté el proceso de {0}; revisa las ventanas de Roblox.' -f $name) 'warn'
+                }
+
+                # Deja lista la instancia para la siguiente cuenta. Solo hace
+                # falta cuando quedan más cuentas por abrir en este trabajo.
+                if ($index -lt $prepared.Count) {
+                    $released = Wait-SingletonRelease -TimeoutSeconds 10
+                    if ($released -gt 0) {
+                        Add-WorkerLine ('Bloqueo de instancia liberado ({0} handle(s)).' -f $released)
+                    }
                 }
             }
 
@@ -911,7 +950,10 @@ function Invoke-WorkerMulti {
                     Start-Sleep -Milliseconds 400
                     if ((Get-RobloxCount) -gt $before) {
                         Start-Sleep -Milliseconds 1000
-                        if ($release) { Close-SingletonMutex | Out-Null }
+                        if ($release) {
+                            $released = Wait-SingletonRelease -TimeoutSeconds 10
+                            if ($released -gt 0) { Add-WorkerLine ('Bloqueo liberado ({0} handle(s)).' -f $released) }
+                        }
                         break
                     }
                 }

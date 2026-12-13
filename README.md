@@ -18,7 +18,7 @@ Hay **dos ediciones**. Usan el mismo motor y los mismos datos; cambia la interfa
 | Servidor local | Sí, interno en `127.0.0.1` | **No usa servidor** |
 | Consumo | Medio | Bajo |
 | Estado | Activa: recibe novedades | Congelada: solo mantenimiento crítico |
-| Descarga | [ZIP moderno](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/download/v2.1.0/RobloxMulti-Modern-v2.1.0.zip) | [ZIP clásico](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/download/v2.1.0/RobloxMulti-Classic-v1.0.0.zip) |
+| Descarga | [ZIP moderno](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/download/v2.1.1/RobloxMulti-Modern-v2.1.1.zip) | [ZIP clásico](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/download/v2.1.1/RobloxMulti-Classic-v1.0.0.zip) |
 | Código | [`modern/`](modern/) | [`classic/`](classic/) |
 
 **¿Cuál uso?**
@@ -36,9 +36,9 @@ La edición clásica es la **v1.0.0 congelada**: funciona igual que antes, no re
 
 ## Descargas
 
-En la release **v2.1.0** están las dos ediciones:
+En la release **v2.1.1** están las dos ediciones:
 
-- **Moderna:** `RobloxMulti-Modern-v2.1.0.zip`
+- **Moderna:** `RobloxMulti-Modern-v2.1.1.zip`
 - **Clásica:** `RobloxMulti-Classic-v1.0.0.zip`
 
 También queda disponible la release original de la clásica: [v1.0.0](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v1.0.0).

@@ -36,7 +36,7 @@ Esta es la **edición clásica** de Roblox Multi-Instancia: una aplicación **Wi
 
 ## Instalación y uso
 
-1. Descarga **`RobloxMulti-Classic-v1.0.0.zip`** desde la [release v2.1.0](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v2.1.0), o el ZIP original de la [release v1.0.0](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v1.0.0).
+1. Descarga **`RobloxMulti-Classic-v1.0.0.zip`** desde la [release v2.1.1](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v2.1.1), o el ZIP original de la [release v1.0.0](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v1.0.0).
 2. Descomprime el proyecto en una carpeta.
 3. Doble clic en **RobloxMulti.vbs** (sin ventana de consola), o en **Iniciar.bat**.
 4. En **Cuentas guardadas**, pulsa **Añadir cuenta**.

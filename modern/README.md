@@ -2,7 +2,7 @@
 
 ![Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE)
-![Version](https://img.shields.io/badge/version-2.1.0-a855f7)
+![Version](https://img.shields.io/badge/version-2.1.1-a855f7)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 Esta es la **edición moderna** de Roblox Multi-Instancia: interfaz web oscura con acentos morados, servida desde tu propio PC y abierta en una ventana de app de Edge o Chrome. El motor sigue siendo **PowerShell 5.1 + DPAPI**, sin instalador, sin drivers y sin modificar los archivos de Roblox.
@@ -25,7 +25,7 @@ Esta es la **edición moderna** de Roblox Multi-Instancia: interfaz web oscura c
 - **Ajustes integrados:** cierre de otros clientes, liberación de mutex, carpeta de datos y salida segura.
 - **Compatible con tus datos anteriores:** conserva el formato de `accounts.json` y las cookies cifradas con DPAPI.
 
-La release **2.1.0** mantiene la interfaz 2.0 y añade la organización en dos ediciones: moderna y clásica. No hay cambios en el motor de cuentas.
+La release **2.1.1** corrige la apertura simultánea de varias cuentas: ahora espera a que cada cliente cree su bloqueo de instancia antes de liberarlo y lanzar la siguiente. La organización en dos ediciones se mantiene igual.
 
 ## Características
 
@@ -47,7 +47,7 @@ La release **2.1.0** mantiene la interfaz 2.0 y añade la organización en dos e
 
 ## Instalación y uso
 
-1. Descarga **`RobloxMulti-Modern-v2.1.0.zip`** desde la [release v2.1.0](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v2.1.0) o usa el código de la carpeta [`modern/`](https://github.com/AlvaarooAguaado/roblox-multi-instancia/tree/main/modern).
+1. Descarga **`RobloxMulti-Modern-v2.1.1.zip`** desde la [release v2.1.1](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v2.1.1) o usa el código de la carpeta [`modern/`](https://github.com/AlvaarooAguaado/roblox-multi-instancia/tree/main/modern).
 2. Descomprime el proyecto en una carpeta.
 3. Doble clic en **RobloxMulti.vbs** (sin ventana de consola) o en **Iniciar.bat**.
 4. En **Tus cuentas**, pulsa **Añadir cuenta**.
