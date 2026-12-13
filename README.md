@@ -18,7 +18,7 @@ Hay **dos ediciones**. Usan el mismo motor y los mismos datos; cambia la interfa
 | Servidor local | Sí, interno en `127.0.0.1` | **No usa servidor** |
 | Consumo | Medio | Bajo |
 | Estado | Activa: recibe novedades | Congelada: solo mantenimiento crítico |
-| Descarga | [ZIP moderno](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/download/v2.1.1/RobloxMulti-Modern-v2.1.1.zip) | [ZIP clásico](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/download/v2.1.1/RobloxMulti-Classic-v1.0.0.zip) |
+| Descarga | [ZIP moderno](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/download/v2.1.2/RobloxMulti-Modern-v2.1.1.zip) | [ZIP clásico](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/download/v2.1.2/RobloxMulti-Classic-v1.0.1.zip) |
 | Código | [`modern/`](modern/) | [`classic/`](classic/) |
 
 **¿Cuál uso?**
@@ -26,7 +26,7 @@ Hay **dos ediciones**. Usan el mismo motor y los mismos datos; cambia la interfa
 - PC con 4 GB de RAM o justo de recursos, o sin Edge/Chrome: **Clásica**.
 - PC normal (8 GB o más) y quieres la interfaz nueva: **Moderna**.
 
-La edición clásica es la **v1.0.0 congelada**: funciona igual que antes, no recibe funciones nuevas y solo se toca si una actualización de Roblox o Windows la rompe. Si eso pasa y arreglarla es complicado, se marcará como obsoleta y se recomendará la moderna.
+La edición clásica es la **v1.0.1 congelada**: la misma app de la v1.0.0 con el fix de apertura simultánea. No recibe funciones nuevas y solo se toca si una actualización de Roblox o Windows la rompe. Si eso pasa y arreglarla es complicado, se marcará como obsoleta y se recomendará la moderna.
 
 ## Capturas
 
@@ -36,10 +36,10 @@ La edición clásica es la **v1.0.0 congelada**: funciona igual que antes, no re
 
 ## Descargas
 
-En la release **v2.1.1** están las dos ediciones:
+En la release **v2.1.2** están las dos ediciones:
 
-- **Moderna:** `RobloxMulti-Modern-v2.1.1.zip`
-- **Clásica:** `RobloxMulti-Classic-v1.0.0.zip`
+- **Moderna:** `RobloxMulti-Modern-v2.1.1.zip` (sin cambios; la 2.1.1 ya funciona)
+- **Clásica:** `RobloxMulti-Classic-v1.0.1.zip` (con el fix de apertura simultánea)
 
 También queda disponible la release original de la clásica: [v1.0.0](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v1.0.0).
 

@@ -1,7 +1,7 @@
 ﻿#requires -version 5.1
 <#
-    Roblox Multi-Instancia
-    ----------------------
+    Roblox Multi-Instancia 1.0.1
+    ----------------------------
     Abre varios clientes de Roblox a la vez y guarda cuentas para abrirlas
     con un clic (sin escribir la contraseña en cada ventana).
 
@@ -267,6 +267,39 @@ function Get-RobloxCount {
 
 function Close-SingletonMutex {
     return [RobloxMulti.MutexKiller]::CloseSingletonHandles(@('RobloxPlayerBeta', 'RobloxPlayerLauncher'))
+}
+
+function Wait-SingletonRelease {
+    param(
+        [int]$TimeoutSeconds = 10,
+        [int]$PollMilliseconds = 300,
+        [int]$SettleMilliseconds = 700
+    )
+    # Espera a que el cliente cree ROBLOX_singletonMutex/Event antes de
+    # liberarlos. Sin esta espera, al abrir dos cuentas seguidas una de las
+    # dos ventanas se queda bloqueada y termina cerrándose.
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $released = 0
+
+    while ((Get-Date) -lt $deadline) {
+        [System.Windows.Forms.Application]::DoEvents()
+        $closed = Close-SingletonMutex
+        if ($closed -gt 0) {
+            $released += $closed
+            # Algunos clientes crean el mutex y el evento por separado.
+            Start-Sleep -Milliseconds $SettleMilliseconds
+            [System.Windows.Forms.Application]::DoEvents()
+            $extra = Close-SingletonMutex
+            if ($extra -gt 0) {
+                $released += $extra
+                continue
+            }
+            break
+        }
+        Start-Sleep -Milliseconds $PollMilliseconds
+    }
+
+    return $released
 }
 
 function Close-AllRobloxClients {
@@ -1462,16 +1495,17 @@ function Open-RobloxAccounts {
 
         $launched = 0
         $errors = @()
+        $index = 0
         foreach ($item in $prepared) {
+            $index++
             try {
                 Write-Log ('Obteniendo ticket para {0}...' -f $item.Account.Username)
                 $ticket = Get-RobloxAuthTicket -Cookie $item.Cookie
                 $uri = New-RobloxLaunchUri -Ticket $ticket -PlaceId $item.PlaceId
 
-                if ($launched -gt 0 -or -not $script:chkCloseOthers.Checked) {
-                    $handles = Close-SingletonMutex
-                    if ($handles -gt 0) { Write-Log ('Bloqueo de instancia liberado ({0} handle(s)).' -f $handles) }
-                }
+                # Libera los bloqueos de los clientes que ya estuvieran abiertos.
+                $handles = Close-SingletonMutex
+                if ($handles -gt 0) { Write-Log ('Bloqueo de instancia liberado ({0} handle(s)).' -f $handles) }
 
                 $beforePids = @(Get-Process -Name 'RobloxPlayerBeta' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
                 $startInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -1490,6 +1524,13 @@ function Open-RobloxAccounts {
                 }
                 if ($newProcess) { Write-Log '  -> cliente iniciado.' }
                 else { Write-Log '  -> no detecté el proceso; revisa las ventanas de Roblox.' }
+
+                # Deja lista la instancia para la siguiente cuenta. Solo hace
+                # falta cuando quedan más cuentas por abrir en este lote.
+                if ($index -lt $prepared.Count) {
+                    $released = Wait-SingletonRelease -TimeoutSeconds 10
+                    if ($released -gt 0) { Write-Log ('Bloqueo de instancia liberado ({0} handle(s)).' -f $released) }
+                }
 
                 $item.Account.LastUsed = (Get-Date).ToString('o')
                 $launched++
@@ -1611,8 +1652,11 @@ $script:btnMultiOpen.Add_Click({
                 Start-Sleep -Milliseconds 400
                 [System.Windows.Forms.Application]::DoEvents()
                 if ((Get-RobloxCount) -gt $before) {
-                    Start-Sleep -Milliseconds 1200
-                    if ($script:chkMutex.Checked) { Close-SingletonMutex | Out-Null }
+                    Start-Sleep -Milliseconds 1000
+                    if ($script:chkMutex.Checked) {
+                        $released = Wait-SingletonRelease -TimeoutSeconds 10
+                        if ($released -gt 0) { Write-Log ('  -> bloqueo liberado ({0}).' -f $released) }
+                    }
                     break
                 }
             }

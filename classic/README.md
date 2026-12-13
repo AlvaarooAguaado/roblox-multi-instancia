@@ -1,13 +1,13 @@
-# Roblox Multi-Instancia 1.0 — Edición clásica (ligera)
+# Roblox Multi-Instancia 1.0.1 — Edición clásica (ligera)
 
 ![Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE)
-![Version](https://img.shields.io/badge/version-1.0.0-64748b)
+![Version](https://img.shields.io/badge/version-1.0.1-64748b)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 Esta es la **edición clásica** de Roblox Multi-Instancia: una aplicación **WinForms** sencilla, sin navegador y sin servidor local. Abre varios clientes de Roblox y guarda tus cuentas con la cookie cifrada con DPAPI.
 
-> **Edición congelada.** Se mantiene tal cual funciona la v1.0.0. No recibe funciones nuevas ni cambios de diseño. Solo se tocará si una actualización de Roblox o Windows la rompe; si arreglarla es complicado, se marcará como obsoleta y se recomendará la edición moderna.
+> **Edición congelada.** No recibe funciones nuevas ni cambios de diseño. La v1.0.1 solo corrige la apertura simultánea de varias cuentas; el resto sigue igual que la v1.0.0. Solo se tocará si una actualización de Roblox o Windows la rompe; si arreglarla es complicado, se marcará como obsoleta y se recomendará la edición moderna.
 
 > **¿Quieres la interfaz nueva?** Usa la [edición moderna](https://github.com/AlvaarooAguaado/roblox-multi-instancia/tree/main/modern), con tema oscuro/morado. Si tu PC va justo de RAM, esta clásica es la opción ligera.
 
@@ -36,7 +36,7 @@ Esta es la **edición clásica** de Roblox Multi-Instancia: una aplicación **Wi
 
 ## Instalación y uso
 
-1. Descarga **`RobloxMulti-Classic-v1.0.0.zip`** desde la [release v2.1.1](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v2.1.1), o el ZIP original de la [release v1.0.0](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v1.0.0).
+1. Descarga **`RobloxMulti-Classic-v1.0.1.zip`** desde la [release v2.1.2](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v2.1.2), o el ZIP original de la [release v1.0.0](https://github.com/AlvaarooAguaado/roblox-multi-instancia/releases/tag/v1.0.0).
 2. Descomprime el proyecto en una carpeta.
 3. Doble clic en **RobloxMulti.vbs** (sin ventana de consola), o en **Iniciar.bat**.
 4. En **Cuentas guardadas**, pulsa **Añadir cuenta**.
