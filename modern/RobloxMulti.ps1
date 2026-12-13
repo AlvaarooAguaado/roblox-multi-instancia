@@ -1,6 +1,6 @@
 ﻿#requires -version 5.1
 <#
-    Roblox Multi-Instancia 2.0
+    Roblox Multi-Instancia 2.1
     --------------------------
     Abre varios clientes de Roblox a la vez y guarda cuentas para abrirlas
     con un clic, sin escribir la contraseña en cada ventana.

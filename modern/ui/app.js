@@ -105,7 +105,7 @@
     accounts: [],
     settings: { closeOthers: true },
     runtime: { busy: false, operation: '', robloxCount: 0, storeDir: '' },
-    app: { version: '2.0.0', hasRoblox: false, dryRun: false },
+    app: { version: '2.1.0', hasRoblox: false, dryRun: false },
     logs: [],
     lastSeq: 0,
     accountsSig: '',
@@ -499,9 +499,9 @@
     $$('.btn-open[data-action="open"]', dom.accountsGrid).forEach((button) => { button.disabled = busy; });
 
     dom.navAccountCount.textContent = String(state.accounts.length);
-    dom.sidebarVersion.textContent = `v${state.app.version || '2.0.0'}`;
+    dom.sidebarVersion.textContent = `v${state.app.version || '2.1.0'}`;
     dom.serverUrl.textContent = window.location.host || '127.0.0.1';
-    dom.aboutVersion.textContent = state.app.version || '2.0.0';
+    dom.aboutVersion.textContent = state.app.version || '2.1.0';
     dom.aboutMode.textContent = state.app.dryRun ? 'Prueba' : 'Local';
     dom.aboutRoblox.textContent = state.app.hasRoblox ? 'Detectado' : 'No encontrado';
     dom.closeOthersToggle.checked = Boolean(state.settings.closeOthers);

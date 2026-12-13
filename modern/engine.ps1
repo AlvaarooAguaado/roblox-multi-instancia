@@ -1,6 +1,6 @@
 ﻿#requires -version 5.1
 <#
-    Motor de Roblox Multi-Instancia 2.0
+    Motor de Roblox Multi-Instancia 2.1
     -----------------------------------
     Aquí viven la tienda cifrada, las llamadas a Roblox, el lanzador de
     clientes y los trabajos en segundo plano. La interfaz web nunca recibe
@@ -210,7 +210,7 @@ namespace RobloxMulti
 # ---------------------------------------------------------------- constantes
 
 $script:AppName = 'Roblox Multi-Instancia'
-$script:AppVersion = '2.0.0'
+$script:AppVersion = '2.1.0'
 $script:DryRun = ($env:ROBLOXMULTI_DRY_RUN -eq '1')
 
 if ($env:ROBLOXMULTI_STORE) {
