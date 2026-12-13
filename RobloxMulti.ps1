@@ -1,1683 +1,1102 @@
 ﻿#requires -version 5.1
 <#
-    Roblox Multi-Instancia
-    ----------------------
+    Roblox Multi-Instancia 2.0
+    --------------------------
     Abre varios clientes de Roblox a la vez y guarda cuentas para abrirlas
-    con un clic (sin escribir la contraseña en cada ventana).
+    con un clic, sin escribir la contraseña en cada ventana.
 
-    Cómo funciona:
-      - Para abrir varias instancias se cierran los handles llamados
-        "ROBLOX_singleton*" de los procesos de Roblox (el bloqueo que impide
-        abrir un segundo cliente).
-      - Las cuentas se guardan con su cookie .ROBLOSECURITY cifrada con DPAPI
-        (solo la puede descifrar tu usuario de Windows). Al abrir una cuenta,
-        la app pide un ticket de autenticación a Roblox y lanza el cliente
-        directamente con ese ticket.
+    La interfaz es una app web local (HTML/CSS/JS) que se abre en una ventana
+    de Edge en modo app y habla con este servidor de PowerShell en 127.0.0.1.
+    Las cookies se guardan cifradas con DPAPI y nunca llegan al navegador.
 
     Uso: doble clic en RobloxMulti.vbs (sin ventana de consola)
-         o ejecutar: powershell -ExecutionPolicy Bypass -File RobloxMulti.ps1
+         o ejecutar: powershell -ExecutionPolicy Bypass -File RobloxMulti.ps1 -Console
+
+    Variables de entorno útiles para pruebas:
+      ROBLOXMULTI_STORE       ruta alternativa de accounts.json
+      ROBLOXMULTI_PORT        puerto fijo
+      ROBLOXMULTI_TOKEN       token fijo de la API
+      ROBLOXMULTI_NO_BROWSER  1 = no abrir la ventana
+      ROBLOXMULTI_DRY_RUN     1 = no lanzar nada de verdad
 
     Usa solo cuentas propias. Guardar cookies y abrir varias cuentas puede ir
     contra los términos de Roblox; úsalo bajo tu responsabilidad.
 #>
 
+param(
+    [switch]$Console,
+    [string]$WorkerJob = ''
+)
+
 $ErrorActionPreference = 'Stop'
+$script:ConsoleMode = [bool]$Console
+$script:ScriptPath = $PSCommandPath
+$script:Root = Split-Path -Parent $PSCommandPath
+$script:UiDir = Join-Path $script:Root 'ui'
 
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName System.Security
-Add-Type -AssemblyName System.Net.Http
+. (Join-Path $script:Root 'engine.ps1')
 
-try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    [Net.ServicePointManager]::Expect100Continue = $false
+if ($WorkerJob) {
+    Invoke-WorkerJob -JobPath $WorkerJob
+    exit 0
 }
-catch { }
 
-[void][System.Windows.Forms.Application]::EnableVisualStyles()
+# --------------------------------------------------------------- utilidades
 
-if (-not ('RobloxMulti.MutexKiller' -as [type])) {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
+$script:NoBrowser = ($env:ROBLOXMULTI_NO_BROWSER -eq '1')
+$script:UiLog = New-Object System.Collections.ArrayList
+$script:LogSeq = 0
+$script:Shutdown = $false
+$script:ExplicitQuit = $false
+$script:CloseAt = $null
+$script:HadHeartbeat = $false
+$script:LastHeartbeat = Get-Date
+$script:StartedAt = Get-Date
+$script:RobloxExe = $null
 
-namespace RobloxMulti
-{
-    public static class MutexKiller
-    {
-        private const int SystemExtendedHandleInformation = 64;
-        private const int ObjectNameInformation = 1;
-        private const int ObjectTypeInformation = 2;
-        private const uint ProcessDupHandle = 0x0040;
-        private const uint DuplicateCloseSource = 0x0001;
-        private const uint DuplicateSameAccess = 0x0002;
-        private const int StatusInfoLengthMismatch = unchecked((int)0xC0000004);
-        private const int StatusBufferTooSmall = unchecked((int)0xC0000023);
+function Add-UiLog {
+    param(
+        [string]$Message,
+        [ValidateSet('info', 'success', 'warn', 'error')][string]$Level = 'info'
+    )
+    $script:LogSeq++
+    [void]$script:UiLog.Add([ordered]@{
+        seq     = $script:LogSeq
+        ts      = (Get-Date).ToString('HH:mm:ss')
+        level   = $Level
+        message = [string]$Message
+    })
+    while ($script:UiLog.Count -gt 400) { $script:UiLog.RemoveAt(0) }
+    if ($script:ConsoleMode) {
+        Write-Host ('[{0}] {1}' -f (Get-Date).ToString('HH:mm:ss'), $Message)
+    }
+}
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct HandleEntry
-        {
-            public IntPtr Object;
-            public IntPtr ProcessId;
-            public IntPtr Handle;
-            public uint GrantedAccess;
-            public ushort CreatorBackTraceIndex;
-            public ushort ObjectTypeIndex;
-            public uint HandleAttributes;
-            public uint Reserved;
+function Show-Fatal {
+    param([string]$Message)
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show($Message, 'Roblox Multi-Instancia', 'OK', 'Error') | Out-Null
+    }
+    catch { }
+    Write-Error $Message
+    exit 1
+}
+
+function New-RandomToken {
+    if ($env:ROBLOXMULTI_TOKEN) { return [string]$env:ROBLOXMULTI_TOKEN }
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return ([Convert]::ToBase64String($bytes)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+# --------------------------------------------------------------- servidor
+
+$script:Token = New-RandomToken
+$script:BrowserProc = $null
+$script:BrowserPid = 0
+
+$fixedPort = 0
+if ($env:ROBLOXMULTI_PORT) {
+    $parsed = 0
+    if ([int]::TryParse([string]$env:ROBLOXMULTI_PORT, [ref]$parsed) -and $parsed -ge 1024 -and $parsed -le 65535) {
+        $fixedPort = $parsed
+    }
+}
+
+$listener = $null
+$port = 0
+if ($fixedPort -gt 0) {
+    $candidate = New-Object System.Net.HttpListener
+    $candidate.Prefixes.Add(('http://127.0.0.1:{0}/' -f $fixedPort))
+    try {
+        $candidate.Start()
+        $listener = $candidate
+        $port = $fixedPort
+    }
+    catch {
+        try { $candidate.Close() } catch { }
+        Show-Fatal ('No se pudo usar el puerto {0}: {1}' -f $fixedPort, $_.Exception.Message)
+    }
+}
+else {
+    for ($attempt = 0; $attempt -lt 30 -and -not $listener; $attempt++) {
+        $candidatePort = Get-Random -Minimum 49152 -Maximum 62000
+        $candidate = New-Object System.Net.HttpListener
+        $candidate.Prefixes.Add(('http://127.0.0.1:{0}/' -f $candidatePort))
+        try {
+            $candidate.Start()
+            $listener = $candidate
+            $port = $candidatePort
         }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct UnicodeString
-        {
-            public ushort Length;
-            public ushort MaximumLength;
-            public IntPtr Buffer;
-        }
-
-        [DllImport("ntdll.dll")]
-        private static extern int NtQuerySystemInformation(int infoClass, IntPtr buffer, int length, out int returnLength);
-
-        [DllImport("ntdll.dll")]
-        private static extern int NtQueryObject(IntPtr handle, int infoClass, IntPtr buffer, int length, out int returnLength);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern IntPtr OpenProcess(uint access, bool inherit, int processId);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool DuplicateHandle(IntPtr sourceProcess, IntPtr sourceHandle, IntPtr targetProcess,
-                                                   out IntPtr targetHandle, uint access, bool inherit, uint options);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CloseHandle(IntPtr handle);
-
-        [DllImport("kernel32.dll")]
-        private static extern IntPtr GetCurrentProcess();
-
-        private static string QueryString(IntPtr handle, int infoClass, int initialSize)
-        {
-            int needed;
-            NtQueryObject(handle, infoClass, IntPtr.Zero, 0, out needed);
-
-            int size = Math.Max(needed, initialSize);
-            for (int attempt = 0; attempt < 4; attempt++)
-            {
-                IntPtr buffer = Marshal.AllocHGlobal(size);
-                try
-                {
-                    int status = NtQueryObject(handle, infoClass, buffer, size, out needed);
-                    if (status == 0)
-                    {
-                        UnicodeString s = (UnicodeString)Marshal.PtrToStructure(buffer, typeof(UnicodeString));
-                        if (s.Buffer == IntPtr.Zero || s.Length == 0) return string.Empty;
-                        return Marshal.PtrToStringUni(s.Buffer, s.Length / 2);
-                    }
-                    if (status != StatusInfoLengthMismatch && status != StatusBufferTooSmall) return null;
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(buffer);
-                }
-                size *= 2;
-            }
-            return null;
-        }
-
-        /// <summary>
-        /// Cierra los handles llamados "ROBLOX_singleton*" (evento/mutex) en los
-        /// procesos indicados. Devuelve cuántos handles se cerraron.
-        /// </summary>
-        public static int CloseSingletonHandles(string[] processNames)
-        {
-            if (processNames == null || processNames.Length == 0) return 0;
-
-            List<int> pids = new List<int>();
-            foreach (string name in processNames)
-            {
-                try
-                {
-                    foreach (Process p in Process.GetProcessesByName(name)) pids.Add(p.Id);
-                }
-                catch { }
-            }
-            if (pids.Count == 0) return 0;
-
-            int size = 1 << 20;
-            IntPtr buffer = IntPtr.Zero;
-            while (true)
-            {
-                buffer = Marshal.AllocHGlobal(size);
-                int returned;
-                int status = NtQuerySystemInformation(SystemExtendedHandleInformation, buffer, size, out returned);
-                if (status == 0) break;
-
-                Marshal.FreeHGlobal(buffer);
-                buffer = IntPtr.Zero;
-
-                if (status == StatusInfoLengthMismatch && size < (1 << 28))
-                {
-                    size *= 2;
-                    continue;
-                }
-                return 0;
-            }
-
-            int closed = 0;
-            try
-            {
-                long count = Marshal.ReadIntPtr(buffer).ToInt64();
-                int entrySize = Marshal.SizeOf(typeof(HandleEntry));
-                long entries = buffer.ToInt64() + IntPtr.Size * 2;
-                IntPtr self = GetCurrentProcess();
-
-                for (long i = 0; i < count; i++)
-                {
-                    HandleEntry entry = (HandleEntry)Marshal.PtrToStructure(
-                        new IntPtr(entries + i * entrySize), typeof(HandleEntry));
-
-                    int pid = entry.ProcessId.ToInt32();
-                    if (!pids.Contains(pid)) continue;
-
-                    IntPtr process = OpenProcess(ProcessDupHandle, false, pid);
-                    if (process == IntPtr.Zero) continue;
-
-                    try
-                    {
-                        IntPtr copy;
-                        if (!DuplicateHandle(process, entry.Handle, self, out copy, 0, false, DuplicateSameAccess))
-                            continue;
-
-                        try
-                        {
-                            string type = QueryString(copy, ObjectTypeInformation, 512);
-                            if (type != "Event" && type != "Mutant") continue;
-
-                            string objectName = QueryString(copy, ObjectNameInformation, 1024);
-                            if (string.IsNullOrEmpty(objectName)) continue;
-                            if (objectName.IndexOf("ROBLOX_singleton", StringComparison.OrdinalIgnoreCase) < 0) continue;
-
-                            IntPtr dummy;
-                            if (DuplicateHandle(process, entry.Handle, self, out dummy, 0, false,
-                                                DuplicateCloseSource | DuplicateSameAccess))
-                            {
-                                CloseHandle(dummy);
-                                closed++;
-                            }
-                        }
-                        finally
-                        {
-                            CloseHandle(copy);
-                        }
-                    }
-                    finally
-                    {
-                        CloseHandle(process);
-                    }
-                }
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(buffer);
-            }
-
-            return closed;
+        catch {
+            try { $candidate.Close() } catch { }
         }
     }
 }
-'@
+
+if (-not $listener) { Show-Fatal 'No se pudo iniciar el servidor local en 127.0.0.1.' }
+
+$script:Port = $port
+$script:BaseUrl = ('http://127.0.0.1:{0}' -f $port)
+$script:AppUrl = ('{0}/?token={1}' -f $script:BaseUrl, [Uri]::EscapeDataString($script:Token))
+
+# ---------------------------------------------------------- trabajos worker
+
+$script:WorkerProc = $null
+$script:WorkerJobPath = ''
+$script:WorkerProgressPath = ''
+$script:WorkerLinesSeen = 0
+$script:Busy = $false
+$script:Operation = ''
+
+function Read-WorkerProgress {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try {
+        $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+            $raw = $reader.ReadToEnd()
+        }
+        finally {
+            $stream.Dispose()
+        }
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+        return ($raw | ConvertFrom-Json -ErrorAction Stop)
+    }
+    catch {
+        return $null
+    }
 }
 
-# ---------------------------------------------------------------- utilidades
-
-function Write-Log {
-    param([string]$Message)
-    if (-not $script:log) { return }
-    $script:log.AppendText(('[{0}] {1}{2}' -f (Get-Date -Format 'HH:mm:ss'), $Message, [Environment]::NewLine))
-    $script:log.SelectionStart = $script:log.TextLength
-    $script:log.ScrollToCaret()
-    [System.Windows.Forms.Application]::DoEvents()
+function Merge-WorkerLines {
+    param($Data)
+    if (-not $Data -or $null -eq $Data.lines) { return }
+    $lines = @($Data.lines)
+    while ($script:WorkerLinesSeen -lt $lines.Count) {
+        $line = $lines[$script:WorkerLinesSeen]
+        $level = 'info'
+        if ($line.level) { $level = [string]$line.level }
+        if (@('info', 'success', 'warn', 'error') -notcontains $level) { $level = 'info' }
+        $script:LogSeq++
+        [void]$script:UiLog.Add([ordered]@{
+            seq     = $script:LogSeq
+            ts      = [string]$line.ts
+            level   = $level
+            message = [string]$line.message
+        })
+        $script:WorkerLinesSeen++
+    }
+    while ($script:UiLog.Count -gt 400) { $script:UiLog.RemoveAt(0) }
 }
 
-function Get-RobloxExe {
-    $roots = @(
-        (Join-Path $env:LOCALAPPDATA 'Roblox\Versions'),
-        (Join-Path ${env:ProgramFiles(x86)} 'Roblox\Versions'),
-        (Join-Path $env:ProgramFiles 'Roblox\Versions')
+function Complete-BackgroundJob {
+    param($Data, [string]$FallbackError = '')
+
+    $status = 'error'
+    if ($Data -and $Data.status) { $status = [string]$Data.status }
+
+    if ($Data -and $Data.lastUsed) {
+        $changed = $false
+        foreach ($prop in $Data.lastUsed.PSObject.Properties) {
+            $account = Find-AccountById -Id $prop.Name
+            if ($account) {
+                $account.LastUsed = [string]$prop.Value
+                $changed = $true
+            }
+        }
+        if ($changed) { Save-Store }
+    }
+
+    if ($status -eq 'done') {
+        Add-UiLog 'Trabajo finalizado.' 'success'
+    }
+    else {
+        if ($FallbackError) { Add-UiLog $FallbackError 'error' }
+        elseif ($Data -and $Data.lines) { Add-UiLog 'El trabajo terminó con errores.' 'error' }
+        else { Add-UiLog 'El trabajo no pudo completarse.' 'error' }
+    }
+
+    $script:Busy = $false
+    $script:Operation = ''
+    $script:WorkerLinesSeen = 0
+
+    if ($script:WorkerProc -and $script:WorkerProc.HasExited) {
+        try { $script:WorkerProc.Dispose() } catch { }
+        $script:WorkerProc = $null
+        try { Remove-Item -LiteralPath $script:WorkerJobPath -Force -ErrorAction SilentlyContinue } catch { }
+        try { Remove-Item -LiteralPath $script:WorkerProgressPath -Force -ErrorAction SilentlyContinue } catch { }
+        $script:WorkerJobPath = ''
+        $script:WorkerProgressPath = ''
+    }
+}
+
+function Update-BackgroundJob {
+    if (-not $script:Busy -or -not $script:WorkerProgressPath) { return }
+
+    $data = Read-WorkerProgress -Path $script:WorkerProgressPath
+    if ($data) {
+        Merge-WorkerLines -Data $data
+        if ($data.status -eq 'done' -or $data.status -eq 'error') {
+            Complete-BackgroundJob -Data $data
+            return
+        }
+    }
+
+    if ($script:WorkerProc -and $script:WorkerProc.HasExited) {
+        Start-Sleep -Milliseconds 150
+        $final = Read-WorkerProgress -Path $script:WorkerProgressPath
+        if ($final) { Merge-WorkerLines -Data $final }
+        if ($final -and ($final.status -eq 'done' -or $final.status -eq 'error')) {
+            Complete-BackgroundJob -Data $final
+        }
+        else {
+            Complete-BackgroundJob -Data $final -FallbackError 'El proceso de apertura terminó inesperadamente. Prueba otra vez.'
+        }
+    }
+}
+
+function Start-BackgroundJob {
+    param(
+        [hashtable]$Payload,
+        [string]$Operation
     )
 
-    $candidates = foreach ($root in $roots) {
-        if (Test-Path -LiteralPath $root) {
-            Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-                $exe = Join-Path $_.FullName 'RobloxPlayerBeta.exe'
-                if (Test-Path -LiteralPath $exe) { Get-Item -LiteralPath $exe }
+    if ($script:Busy) { throw 'Ya hay una apertura en curso. Espera a que termine.' }
+
+    $jobsDir = Join-Path $script:StoreDir 'jobs'
+    if (-not (Test-Path -LiteralPath $jobsDir)) {
+        New-Item -ItemType Directory -Path $jobsDir -Force | Out-Null
+    }
+
+    $jobId = [guid]::NewGuid().ToString('N')
+    $jobPath = Join-Path $jobsDir ('job-{0}.json' -f $jobId)
+    $progressPath = Join-Path $jobsDir ('progress-{0}.json' -f $jobId)
+
+    $Payload['id'] = $jobId
+    $Payload['progressPath'] = $progressPath
+    $json = $Payload | ConvertTo-Json -Depth 6 -Compress
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($jobPath, $json, $utf8)
+
+    $powerShellExe = Join-Path $PSHOME 'powershell.exe'
+    if (-not (Test-Path -LiteralPath $powerShellExe)) { $powerShellExe = 'powershell.exe' }
+    $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -WorkerJob "{1}"' -f $script:ScriptPath, $jobPath
+
+    try {
+        $proc = Start-Process -FilePath $powerShellExe -ArgumentList $argLine -WindowStyle Hidden -PassThru
+    }
+    catch {
+        try { Remove-Item -LiteralPath $jobPath -Force -ErrorAction SilentlyContinue } catch { }
+        throw ('No se pudo iniciar el proceso de apertura: ' + $_.Exception.Message)
+    }
+
+    $script:WorkerProc = $proc
+    $script:WorkerJobPath = $jobPath
+    $script:WorkerProgressPath = $progressPath
+    $script:WorkerLinesSeen = 0
+    $script:Busy = $true
+    $script:Operation = $Operation
+    $script:HadHeartbeat = $true
+    Add-UiLog $Operation
+}
+
+# ----------------------------------------------------------- HTTP helpers
+
+$script:Csp = "default-src 'self'; img-src 'self' data: https://*.roblox.com https://*.rbxcdn.com; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+function Set-SecurityHeaders {
+    param($Response)
+    $Response.Headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
+    $Response.Headers['Pragma'] = 'no-cache'
+    $Response.Headers['X-Content-Type-Options'] = 'nosniff'
+    $Response.Headers['Referrer-Policy'] = 'no-referrer'
+    $Response.Headers['X-Frame-Options'] = 'DENY'
+    $Response.Headers['Content-Security-Policy'] = $script:Csp
+}
+
+function Send-Bytes {
+    param(
+        $Context,
+        [byte[]]$Bytes,
+        [string]$ContentType = 'application/octet-stream',
+        [int]$Status = 200
+    )
+    $response = $Context.Response
+    $response.StatusCode = $Status
+    $response.ContentType = $ContentType
+    Set-SecurityHeaders -Response $response
+    $response.ContentLength64 = $Bytes.Length
+    try {
+        $response.OutputStream.Write($Bytes, 0, $Bytes.Length)
+        $response.OutputStream.Close()
+    }
+    catch { }
+}
+
+function Send-Json {
+    param(
+        $Context,
+        $Data,
+        [int]$Status = 200
+    )
+    $json = $Data | ConvertTo-Json -Depth 10 -Compress
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+    Send-Bytes -Context $Context -Bytes $bytes -ContentType 'application/json; charset=utf-8' -Status $Status
+}
+
+function Send-NoContent {
+    param($Context)
+    $response = $Context.Response
+    $response.StatusCode = 204
+    Set-SecurityHeaders -Response $response
+    try { $response.OutputStream.Close() } catch { }
+}
+
+function Read-JsonBody {
+    param($Context)
+    $reader = New-Object System.IO.StreamReader($Context.Request.InputStream, [System.Text.Encoding]::UTF8)
+    try { $raw = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    try {
+        return ($raw | ConvertFrom-Json -ErrorAction Stop)
+    }
+    catch {
+        throw 'Los datos enviados no tienen un formato válido.'
+    }
+}
+
+function Test-JsonProperty {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $false }
+    return (@($Object.PSObject.Properties.Name) -contains $Name)
+}
+
+function Get-PublicAccount {
+    param($Account)
+    return [ordered]@{
+        id          = [string]$Account.Id
+        username    = [string]$Account.Username
+        displayName = [string]$Account.DisplayName
+        userId      = [long]$Account.UserId
+        place       = [string]$Account.Place
+        added       = [string]$Account.Added
+        lastUsed    = [string]$Account.LastUsed
+    }
+}
+
+function Get-StatePayload {
+    $currentPort = $script:Port
+    $count = 0
+    try { $count = Get-RobloxCount } catch { $count = 0 }
+    $accounts = @()
+    foreach ($account in @($script:Accounts)) {
+        $accounts += Get-PublicAccount -Account $account
+    }
+    return [ordered]@{
+        app      = [ordered]@{
+            name      = $script:AppName
+            version   = $script:AppVersion
+            dryRun    = [bool]$script:DryRun
+            hasRoblox = [bool]$script:RobloxExe
+            robloxExe = [string]$script:RobloxExe
+        }
+        runtime  = [ordered]@{
+            busy        = [bool]$script:Busy
+            operation   = [string]$script:Operation
+            robloxCount = [int]$count
+            port        = [int]$currentPort
+            storeDir    = [string]$script:StoreDir
+        }
+        settings = [ordered]@{
+            closeOthers = [bool]$script:CloseOthers
+        }
+        accounts = $accounts
+        logs     = @($script:UiLog)
+    }
+}
+
+function Test-ApiToken {
+    param($Context)
+    $provided = [string]$Context.Request.Headers['X-RM-Token']
+    if ($provided -eq $script:Token) { return $true }
+    if ($Context.Request.Url.AbsolutePath -eq '/api/close') {
+        $queryToken = [string]$Context.Request.QueryString['token']
+        if ($queryToken -eq $script:Token) { return $true }
+    }
+    return $false
+}
+
+function Send-ApiError {
+    param($Context, [string]$Message, [int]$Status = 400, [string]$Code = '')
+    $payload = [ordered]@{ error = $Message }
+    if ($Code) { $payload['code'] = $Code }
+    Send-Json -Context $Context -Data $payload -Status $Status
+}
+
+# ------------------------------------------------------------- API actions
+
+function Invoke-AccountCreate {
+    param($Context, $Body)
+
+    $cookie = Normalize-Cookie ([string]$Body.cookie)
+    $alias = ''
+    if (Test-JsonProperty $Body 'alias') { $alias = ([string]$Body.alias).Trim() }
+    $placeText = ''
+    if (Test-JsonProperty $Body 'place') { $placeText = ([string]$Body.place).Trim() }
+    $force = $false
+    if (Test-JsonProperty $Body 'force') { $force = [bool]$Body.force }
+
+    if (-not $cookie) {
+        Send-ApiError -Context $Context -Message 'Pega la cookie .ROBLOSECURITY de la cuenta.' -Code 'cookie_required'
+        return
+    }
+
+    $placeId = ''
+    if ($placeText) {
+        $placeId = Get-PlaceIdFromText $placeText
+        if (-not $placeId) {
+            Send-ApiError -Context $Context -Message 'No reconozco esa experiencia. Escribe el ID (por ejemplo 1818) o el enlace del juego.' -Code 'place_invalid'
+            return
+        }
+    }
+
+    $user = $null
+    $validationError = ''
+    try {
+        $user = Get-RobloxUserInfo -Cookie $cookie
+    }
+    catch {
+        $validationError = $_.Exception.Message
+        if (-not $force) {
+            $payload = [ordered]@{
+                error    = $validationError
+                code     = 'cookie_invalid'
+                canForce = $true
+            }
+            Send-Json -Context $Context -Data $payload -Status 422
+            return
+        }
+    }
+
+    $username = ''
+    $displayName = ''
+    $userId = 0
+    if ($user) {
+        $username = [string]$user.Name
+        $userId = [long]$user.Id
+        if ($alias) { $displayName = $alias }
+        elseif ($user.DisplayName) { $displayName = [string]$user.DisplayName }
+        else { $displayName = $username }
+    }
+    else {
+        $username = if ($alias) { $alias } else { 'Cuenta' }
+        $displayName = $username
+    }
+    if (-not $username) { $username = 'Cuenta' }
+    if (-not $displayName) { $displayName = $username }
+
+    $existing = $null
+    if ($userId -gt 0) {
+        $existing = $script:Accounts | Where-Object { [long]$_.UserId -eq $userId } | Select-Object -First 1
+    }
+    if (-not $existing) {
+        $existing = $script:Accounts | Where-Object { $_.Username -ieq $username } | Select-Object -First 1
+    }
+
+    $cookieProtected = Protect-Cookie $cookie
+    if ($existing) {
+        $existing.Username = $username
+        $existing.DisplayName = $displayName
+        $existing.UserId = $userId
+        $existing.CookieProtected = $cookieProtected
+        $existing.Place = $placeId
+        Add-UiLog ('Cuenta actualizada: ' + $username) 'success'
+        $account = $existing
+    }
+    else {
+        $account = [pscustomobject]@{
+            Id              = [guid]::NewGuid().ToString('N')
+            Username        = $username
+            DisplayName     = $displayName
+            UserId          = $userId
+            CookieProtected = $cookieProtected
+            Place           = $placeId
+            Added           = (Get-Date).ToString('o')
+            LastUsed        = ''
+        }
+        $script:Accounts += $account
+        Add-UiLog ('Cuenta añadida: ' + $username) 'success'
+    }
+
+    if ($validationError) { Add-UiLog ('La cookie de {0} no se pudo validar: {1}' -f $username, $validationError) 'warn' }
+    Save-Store
+    Send-Json -Context $Context -Data ([ordered]@{ ok = $true; account = (Get-PublicAccount -Account $account) })
+}
+
+function Invoke-AccountUpdate {
+    param($Context, [string]$Id, $Body)
+
+    $account = Find-AccountById -Id $Id
+    if (-not $account) {
+        Send-ApiError -Context $Context -Message 'Esa cuenta ya no existe.' -Status 404 -Code 'not_found'
+        return
+    }
+
+    $alias = [string]$account.DisplayName
+    if (Test-JsonProperty $Body 'alias') { $alias = ([string]$Body.alias).Trim() }
+    $force = $false
+    if (Test-JsonProperty $Body 'force') { $force = [bool]$Body.force }
+    $placeText = [string]$account.Place
+    if (Test-JsonProperty $Body 'place') { $placeText = ([string]$Body.place).Trim() }
+
+    $placeId = ''
+    if ($placeText) {
+        $placeId = Get-PlaceIdFromText $placeText
+        if (-not $placeId) {
+            Send-ApiError -Context $Context -Message 'No reconozco esa experiencia. Escribe el ID o el enlace del juego.' -Code 'place_invalid'
+            return
+        }
+    }
+
+    $newCookie = ''
+    if (Test-JsonProperty $Body 'cookie') { $newCookie = Normalize-Cookie ([string]$Body.cookie) }
+
+    $validationError = ''
+    if ($newCookie) {
+        $user = $null
+        try {
+            $user = Get-RobloxUserInfo -Cookie $newCookie
+        }
+        catch {
+            $validationError = $_.Exception.Message
+            if (-not $force) {
+                $payload = [ordered]@{
+                    error    = $validationError
+                    code     = 'cookie_invalid'
+                    canForce = $true
+                }
+                Send-Json -Context $Context -Data $payload -Status 422
+                return
+            }
+        }
+
+        $account.CookieProtected = Protect-Cookie $newCookie
+        if ($user) {
+            $account.Username = [string]$user.Name
+            $account.UserId = [long]$user.Id
+            if (-not (Test-JsonProperty $Body 'alias')) {
+                if ($user.DisplayName) { $alias = [string]$user.DisplayName }
+                else { $alias = [string]$user.Name }
             }
         }
     }
 
-    $best = $candidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($best) { return $best.FullName }
-    return $null
+    if (-not $alias) { $alias = [string]$account.Username }
+    $account.DisplayName = $alias
+    $account.Place = $placeId
+
+    if ($validationError) { Add-UiLog ('La cookie de {0} no se pudo validar: {1}' -f $account.Username, $validationError) 'warn' }
+    Add-UiLog ('Cuenta actualizada: ' + $account.Username) 'success'
+    Save-Store
+    Send-Json -Context $Context -Data ([ordered]@{ ok = $true; account = (Get-PublicAccount -Account $account) })
 }
 
-function Get-RobloxCount {
-    return @(Get-Process -Name 'RobloxPlayerBeta' -ErrorAction SilentlyContinue).Count
-}
-
-function Close-SingletonMutex {
-    return [RobloxMulti.MutexKiller]::CloseSingletonHandles(@('RobloxPlayerBeta', 'RobloxPlayerLauncher'))
-}
-
-function Close-AllRobloxClients {
-    $names = @('RobloxPlayerBeta', 'RobloxPlayerLauncher')
-    $processes = @()
-    foreach ($name in $names) {
-        $processes += @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+function Invoke-AccountDelete {
+    param($Context, [string]$Id)
+    $account = Find-AccountById -Id $Id
+    if (-not $account) {
+        Send-ApiError -Context $Context -Message 'Esa cuenta ya no existe.' -Status 404 -Code 'not_found'
+        return
     }
-    if ($processes.Count -eq 0) { return 0 }
+    $name = [string]$account.Username
+    $script:Accounts = @($script:Accounts | Where-Object { [string]$_.Id -ne [string]$Id })
+    Save-Store
+    Add-UiLog ('Cuenta eliminada: ' + $name) 'warn'
+    Send-Json -Context $Context -Data ([ordered]@{ ok = $true })
+}
 
-    $total = $processes.Count
-    foreach ($process in $processes) {
-        try { [void]$process.CloseMainWindow() } catch { }
+function Invoke-OpenAccounts {
+    param($Context, $Body, [string]$SingleId = '')
+
+    $ids = @()
+    if ($SingleId) {
+        $ids = @($SingleId)
+    }
+    elseif (Test-JsonProperty $Body 'ids') {
+        $ids = @($Body.ids | ForEach-Object { [string]$_ })
     }
 
-    $deadline = (Get-Date).AddSeconds(4)
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Milliseconds 300
-        [System.Windows.Forms.Application]::DoEvents()
-        $left = 0
-        foreach ($name in $names) {
-            $left += @(Get-Process -Name $name -ErrorAction SilentlyContinue).Count
+    if ($ids.Count -eq 0) {
+        Send-ApiError -Context $Context -Message 'Selecciona al menos una cuenta.' -Code 'ids_required'
+        return
+    }
+
+    $names = @()
+    foreach ($id in $ids) {
+        $account = Find-AccountById -Id $id
+        if (-not $account) {
+            Send-ApiError -Context $Context -Message 'Una de las cuentas seleccionadas ya no existe.' -Status 404
+            return
         }
-        if ($left -eq 0) { return $total }
+        $names += [string]$account.Username
     }
 
-    foreach ($name in $names) {
-        foreach ($process in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
-            try { $process.Kill() } catch { }
+    $closeOthers = $script:CloseOthers
+    if (Test-JsonProperty $Body 'closeOthers') { $closeOthers = [bool]$Body.closeOthers }
+
+    $label = if ($names.Count -eq 1) { 'Abriendo la cuenta ' + $names[0] + '...' } else { 'Abriendo ' + $names.Count + ' cuentas...' }
+    try {
+        Start-BackgroundJob -Payload @{
+            mode        = 'accounts'
+            ids         = $ids
+            closeOthers = $closeOthers
+        } -Operation $label
+    }
+    catch {
+        Send-ApiError -Context $Context -Message $_.Exception.Message -Status 409 -Code 'busy'
+        return
+    }
+
+    Send-Json -Context $Context -Data ([ordered]@{ ok = $true; message = $label })
+}
+
+function Invoke-OpenMulti {
+    param($Context, $Body)
+
+    $count = 2
+    if (Test-JsonProperty $Body 'count') {
+        try { $count = [int]$Body.count } catch { $count = 2 }
+    }
+    if ($count -lt 1) { $count = 1 }
+    if ($count -gt 10) { $count = 10 }
+
+    $placeText = ''
+    if (Test-JsonProperty $Body 'place') { $placeText = ([string]$Body.place).Trim() }
+    $target = ''
+    if ($placeText) {
+        $placeId = Get-PlaceIdFromText $placeText
+        if ($placeId) {
+            $target = 'roblox://experiences/start?placeId=' + $placeId
+        }
+        elseif ($placeText -match '^roblox(-player)?:') {
+            $target = $placeText
+        }
+        elseif ($placeText -match '^https?://') {
+            $target = $placeText
+        }
+        else {
+            Send-ApiError -Context $Context -Message 'Ese enlace no parece una experiencia de Roblox.' -Code 'place_invalid'
+            return
         }
     }
-    Start-Sleep -Milliseconds 500
-    return $total
-}
 
-# ------------------------------------------------------- cuentas guardadas
+    $release = $true
+    if (Test-JsonProperty $Body 'closeMutex') { $release = [bool]$Body.closeMutex }
 
-$script:StoreDir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'RobloxMulti'
-$script:StorePath = Join-Path $script:StoreDir 'accounts.json'
-$script:Accounts = @()
-$script:CloseOthers = $true
-
-function Protect-Cookie {
-    param([string]$Cookie)
-    if (-not $Cookie) { return '' }
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Cookie)
-    $entropy = New-Object byte[] 0
-    $protected = [System.Security.Cryptography.ProtectedData]::Protect(
-        $bytes, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-    return [Convert]::ToBase64String($protected)
-}
-
-function Unprotect-Cookie {
-    param([string]$Protected)
-    if (-not $Protected) { return '' }
-    $bytes = [Convert]::FromBase64String($Protected)
-    $entropy = New-Object byte[] 0
-    $plain = [System.Security.Cryptography.ProtectedData]::Unprotect(
-        $bytes, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-    return [System.Text.Encoding]::UTF8.GetString($plain)
-}
-
-function Normalize-Cookie {
-    param([string]$Value)
-    if (-not $Value) { return '' }
-    $cookie = $Value.Trim()
-    $cookie = $cookie -replace '(?i)^\s*cookie\s*:\s*', ''
-    $cookie = $cookie -replace '(?i)^\.ROBLOSECURITY\s*=\s*', ''
-    if ($cookie.Length -ge 2 -and $cookie.StartsWith('"') -and $cookie.EndsWith('"')) {
-        $cookie = $cookie.Substring(1, $cookie.Length - 2)
+    if (-not $target -and -not $script:RobloxExe -and -not $script:DryRun) {
+        Send-ApiError -Context $Context -Message 'No encuentro RobloxPlayerBeta.exe. Abre Roblox una vez para que se instale.' -Code 'roblox_missing'
+        return
     }
-    $cookie = $cookie -replace '\s+', ''
-    return $cookie
+
+    try {
+        Start-BackgroundJob -Payload @{
+            mode        = 'multi'
+            count       = $count
+            placeTarget = $target
+            closeMutex  = $release
+        } -Operation ('Abriendo ' + $count + ' cliente(s)...')
+    }
+    catch {
+        Send-ApiError -Context $Context -Message $_.Exception.Message -Status 409 -Code 'busy'
+        return
+    }
+
+    Send-Json -Context $Context -Data ([ordered]@{ ok = $true })
 }
 
-function Save-Store {
+function Invoke-SetSettings {
+    param($Context, $Body)
+    if (Test-JsonProperty $Body 'closeOthers') {
+        $script:CloseOthers = [bool]$Body.closeOthers
+        Save-Store
+        Add-UiLog ('Ajuste guardado: cerrar otros clientes = {0}' -f $script:CloseOthers)
+    }
+    Send-Json -Context $Context -Data ([ordered]@{ ok = $true; settings = [ordered]@{ closeOthers = [bool]$script:CloseOthers } })
+}
+
+function Invoke-MutexRelease {
+    param($Context)
+    try {
+        $closed = Close-SingletonMutex
+        if ($closed -gt 0) { Add-UiLog ('Bloqueo de instancia liberado ({0} handle(s)).' -f $closed) 'success' }
+        else { Add-UiLog 'No había ningún bloqueo activo.' }
+        Send-Json -Context $Context -Data ([ordered]@{ ok = $true; closed = [int]$closed })
+    }
+    catch {
+        Send-ApiError -Context $Context -Message ('No se pudo liberar el bloqueo: ' + $_.Exception.Message) -Status 500
+    }
+}
+
+function Invoke-ClearLogs {
+    param($Context)
+    $script:UiLog.Clear()
+    Add-UiLog 'Registro vaciado.'
+    Send-Json -Context $Context -Data ([ordered]@{ ok = $true })
+}
+
+function Invoke-DataFolder {
+    param($Context)
     try {
         if (-not (Test-Path -LiteralPath $script:StoreDir)) {
             New-Item -ItemType Directory -Path $script:StoreDir -Force | Out-Null
         }
-
-        $accounts = @()
-        foreach ($account in @($script:Accounts)) {
-            $accounts += [ordered]@{
-                id          = [string]$account.Id
-                username    = [string]$account.Username
-                displayName = [string]$account.DisplayName
-                userId      = [long]$account.UserId
-                cookie      = [string]$account.CookieProtected
-                place       = [string]$account.Place
-                added       = [string]$account.Added
-                lastUsed    = [string]$account.LastUsed
-            }
-        }
-
-        $payload = [ordered]@{
-            version     = 1
-            closeOthers = [bool]$script:CloseOthers
-            accounts    = $accounts
-        }
-
-        $json = $payload | ConvertTo-Json -Depth 6
-        $temp = $script:StorePath + '.tmp'
-        $utf8 = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($temp, $json, $utf8)
-        Move-Item -LiteralPath $temp -Destination $script:StorePath -Force
+        Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $script:StoreDir) | Out-Null
+        Send-Json -Context $Context -Data ([ordered]@{ ok = $true })
     }
     catch {
-        Write-Log ('No se pudieron guardar las cuentas: ' + $_.Exception.Message)
+        Send-ApiError -Context $Context -Message ('No se pudo abrir la carpeta: ' + $_.Exception.Message) -Status 500
     }
 }
 
-function Initialize-Store {
-    $script:Accounts = @()
-    $script:CloseOthers = $true
-
-    if (-not (Test-Path -LiteralPath $script:StorePath)) { return }
-
-    try {
-        $raw = Get-Content -LiteralPath $script:StorePath -Raw -ErrorAction Stop
-        if ([string]::IsNullOrWhiteSpace($raw)) { return }
-        $data = $raw | ConvertFrom-Json -ErrorAction Stop
-
-        if ($null -ne $data.closeOthers) {
-            $script:CloseOthers = [bool]$data.closeOthers
-        }
-
-        $loaded = @()
-        foreach ($item in @($data.accounts)) {
-            if ($null -eq $item -or -not $item.id) { continue }
-            $userId = 0
-            if ($null -ne $item.userId) {
-                try { $userId = [long]$item.userId } catch { $userId = 0 }
-            }
-            $loaded += [pscustomobject]@{
-                Id              = [string]$item.id
-                Username        = [string]$item.username
-                DisplayName     = [string]$item.displayName
-                UserId          = $userId
-                CookieProtected = [string]$item.cookie
-                Place           = [string]$item.place
-                Added           = [string]$item.added
-                LastUsed        = [string]$item.lastUsed
-            }
-        }
-        $script:Accounts = $loaded
-    }
-    catch {
-        Write-Log ('No se pudieron cargar las cuentas guardadas: ' + $_.Exception.Message)
-        try {
-            Copy-Item -LiteralPath $script:StorePath -Destination ($script:StorePath + '.bak') -Force
-        }
-        catch { }
-        $script:Accounts = @()
-    }
+function Invoke-Quit {
+    param($Context)
+    Send-Json -Context $Context -Data ([ordered]@{ ok = $true })
+    $script:ExplicitQuit = $true
+    $script:Shutdown = $true
 }
 
-# --------------------------------------------------------------- API Roblox
-
-$script:UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-
-function Invoke-RobloxHttp {
-    param(
-        [Parameter(Mandatory = $true)][string]$Uri,
-        [ValidateSet('GET', 'POST')][string]$Method = 'GET',
-        [string]$Cookie = '',
-        [hashtable]$Headers = @{},
-        [object]$Body = $null,
-        [string]$ContentType = 'application/x-www-form-urlencoded'
-    )
-
-    $handler = New-Object System.Net.Http.HttpClientHandler
-    $handler.UseCookies = $false
-    $handler.AllowAutoRedirect = $true
-    $handler.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
-
-    $client = New-Object System.Net.Http.HttpClient -ArgumentList $handler
-    $client.Timeout = [TimeSpan]::FromSeconds(15)
-    $request = $null
-    $response = $null
-
-    try {
-        $request = New-Object System.Net.Http.HttpRequestMessage
-        $request.Method = New-Object System.Net.Http.HttpMethod -ArgumentList $Method
-        $request.RequestUri = [Uri]$Uri
-        [void]$request.Headers.TryAddWithoutValidation('User-Agent', $script:UserAgent)
-        [void]$request.Headers.TryAddWithoutValidation('Accept', 'application/json, text/plain, */*')
-        if ($Cookie) {
-            [void]$request.Headers.TryAddWithoutValidation('Cookie', '.ROBLOSECURITY=' + $Cookie)
-        }
-        foreach ($key in $Headers.Keys) {
-            [void]$request.Headers.TryAddWithoutValidation([string]$key, [string]$Headers[$key])
-        }
-        if ($null -ne $Body) {
-            $request.Content = New-Object System.Net.Http.StringContent -ArgumentList ([string]$Body), ([System.Text.Encoding]::UTF8), $ContentType
-        }
-
-        $response = $client.SendAsync($request).GetAwaiter().GetResult()
-        try {
-            $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            $headerTable = @{}
-            foreach ($header in $response.Headers) {
-                $headerTable[$header.Key.ToLowerInvariant()] = (@($header.Value) -join ', ')
-            }
-            foreach ($header in $response.Content.Headers) {
-                $headerTable[$header.Key.ToLowerInvariant()] = (@($header.Value) -join ', ')
-            }
-            return [pscustomobject]@{
-                Status  = [int]$response.StatusCode
-                Content = $text
-                Headers = $headerTable
-            }
-        }
-        finally {
-            $response.Dispose()
-        }
-    }
-    catch {
-        $inner = $_.Exception
-        while ($inner.InnerException) { $inner = $inner.InnerException }
-        if ($inner -is [System.Threading.Tasks.TaskCanceledException] -or $inner -is [System.TimeoutException]) {
-            throw 'Roblox tardó demasiado en responder. Inténtalo de nuevo.'
-        }
-        if ($inner -is [System.Net.Http.HttpRequestException] -or $inner -is [System.Net.WebException]) {
-            throw 'No se pudo conectar con Roblox. Comprueba tu conexión a Internet.'
-        }
-        throw
-    }
-    finally {
-        if ($request) { $request.Dispose() }
-        $client.Dispose()
-        $handler.Dispose()
-    }
-}
-
-function Get-RobloxApiError {
-    param($Response)
-    if ($Response -and $Response.Content) {
-        try {
-            $json = $Response.Content | ConvertFrom-Json
-            if ($json.errors) {
-                $messages = @()
-                foreach ($errorItem in @($json.errors)) {
-                    if ($errorItem.message) { $messages += [string]$errorItem.message }
-                }
-                if ($messages.Count -gt 0) { return ($messages -join ' ') }
-            }
-        }
-        catch { }
-    }
-    if ($Response) {
-        switch ($Response.Status) {
-            401 { return 'La cookie no es válida o ha caducado.' }
-            403 { return 'Solicitud rechazada (403). Puede que la cookie haya caducado o Roblox pida una verificación.' }
-            429 { return 'Demasiadas solicitudes. Espera un minuto y vuelve a intentarlo.' }
-            default {
-                if ($Response.Status -ge 500) { return 'Roblox está teniendo problemas. Inténtalo más tarde.' }
-            }
-        }
-    }
-    return 'Error desconocido.'
-}
-
-function Get-RobloxUserInfo {
-    param([string]$Cookie)
-
-    $headers = @{ Referer = 'https://www.roblox.com/'; Origin = 'https://www.roblox.com' }
-    $response = Invoke-RobloxHttp -Uri 'https://users.roblox.com/v1/users/authenticated' -Cookie $Cookie -Headers $headers
-
-    if ($response.Status -eq 200 -and $response.Content) {
-        try {
-            $json = $response.Content | ConvertFrom-Json
-            $name = [string]$json.name
-            $id = [long]$json.id
-            if ($name -and $id -gt 0) {
-                return [pscustomobject]@{
-                    Name        = $name
-                    DisplayName = [string]$json.displayName
-                    Id          = $id
-                }
-            }
-        }
-        catch { }
-    }
-
-    try {
-        $alt = Invoke-RobloxHttp -Uri 'https://www.roblox.com/my/account/json' -Cookie $Cookie -Headers $headers
-        if ($alt.Status -eq 200 -and $alt.Content) {
-            $json = $alt.Content | ConvertFrom-Json
-            $name = [string]$json.Name
-            $id = [long]$json.UserId
-            if ($name -and $id -gt 0) {
-                return [pscustomobject]@{
-                    Name        = $name
-                    DisplayName = [string]$json.DisplayName
-                    Id          = $id
-                }
-            }
-        }
-    }
-    catch { }
-
-    if ($response.Status -eq 401) {
-        throw 'La cookie no es válida o ha caducado. Vuelve a iniciar sesión en roblox.com y copia una nueva.'
-    }
-
-    $detail = Get-RobloxApiError -Response $response
-    throw ('Roblox no aceptó la cookie (HTTP {0}). {1}' -f $response.Status, $detail)
-}
-
-function Get-RobloxAuthTicket {
-    param([string]$Cookie)
-
-    $baseHeaders = @{ Referer = 'https://www.roblox.com/'; Origin = 'https://www.roblox.com' }
-
-    # 1) Roblox exige un "client assertion" ligado a la sesión.
-    $assertResponse = Invoke-RobloxHttp -Uri 'https://auth.roblox.com/v1/client-assertion' -Cookie $Cookie -Headers $baseHeaders
-    $assertion = $null
-    $assertError = $null
-    if ($assertResponse.Status -eq 200 -and $assertResponse.Content) {
-        try {
-            $assertJson = $assertResponse.Content | ConvertFrom-Json
-            if ($assertJson.clientAssertion) { $assertion = [string]$assertJson.clientAssertion }
-        }
-        catch { }
-    }
-
-    if (-not $assertion) {
-        $assertError = Get-RobloxApiError -Response $assertResponse
-        if ($assertResponse.Status -eq 401) {
-            throw 'La cookie no es válida o ha caducado. Vuelve a iniciar sesión en roblox.com y copia una nueva.'
-        }
-        if ($assertResponse.Status -eq 429) {
-            throw 'Demasiadas solicitudes a Roblox. Espera un minuto y vuelve a intentarlo.'
-        }
-    }
-
-    # 2) Token CSRF. Un POST sin token devuelve 403 con la cabecera x-csrf-token.
-    $first = Invoke-RobloxHttp -Uri 'https://auth.roblox.com/v1/authentication-ticket/' -Method POST -Cookie $Cookie -Headers $baseHeaders -Body ''
-    if ($first.Headers['rbx-authentication-ticket']) {
-        return $first.Headers['rbx-authentication-ticket']
-    }
-
-    $csrf = $first.Headers['x-csrf-token']
-    if (-not $csrf) {
-        $logout = Invoke-RobloxHttp -Uri 'https://auth.roblox.com/v2/logout' -Method POST -Cookie $Cookie -Headers $baseHeaders -Body ''
-        $csrf = $logout.Headers['x-csrf-token']
-    }
-    if (-not $csrf) {
-        $detail = if ($assertError) { $assertError } else { Get-RobloxApiError -Response $first }
-        throw ('No se pudo iniciar la autenticación con Roblox. ' + $detail)
-    }
-
-    # 3) Canje del client assertion por el ticket de autenticación.
-    $attempts = @()
-    if ($assertion) {
-        $attempts += [pscustomobject]@{
-            Body        = 'clientAssertion=' + [Uri]::EscapeDataString($assertion)
-            ContentType = 'application/x-www-form-urlencoded'
-        }
-        $attempts += [pscustomobject]@{
-            Body        = (@{ clientAssertion = $assertion } | ConvertTo-Json -Compress)
-            ContentType = 'application/json'
-        }
-    }
-    $attempts += [pscustomobject]@{
-        Body        = ''
-        ContentType = 'application/x-www-form-urlencoded'
-    }
-
-    $lastResponse = $first
-    foreach ($attempt in $attempts) {
-        $headers = @{
-            Referer      = 'https://www.roblox.com/'
-            Origin       = 'https://www.roblox.com'
-            'X-CSRF-TOKEN' = $csrf
-        }
-        $response = Invoke-RobloxHttp -Uri 'https://auth.roblox.com/v1/authentication-ticket/' -Method POST -Cookie $Cookie -Headers $headers -Body $attempt.Body -ContentType $attempt.ContentType
-        $lastResponse = $response
-        if ($response.Headers['rbx-authentication-ticket']) {
-            return $response.Headers['rbx-authentication-ticket']
-        }
-        if ($response.Headers['x-csrf-token']) {
-            $csrf = $response.Headers['x-csrf-token']
-        }
-    }
-
-    $detail = Get-RobloxApiError -Response $lastResponse
-    if ($assertError -and $detail -eq 'Error desconocido.') { $detail = $assertError }
-    throw ('Roblox no devolvió un ticket de autenticación. ' + $detail)
-}
-
-function Get-PlaceIdFromText {
-    param([string]$Text)
-    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
-    $value = $Text.Trim()
-    if ($value -match '^\d+$') { return $value }
-    if ($value -match '(?i)placeId=(\d+)') { return $Matches[1] }
-    if ($value -match '(?i)/games/(\d+)') { return $Matches[1] }
-    if ($value -match '(?i)/game/(\d+)') { return $Matches[1] }
-    return $null
-}
-
-function New-RobloxLaunchUri {
-    param(
-        [Parameter(Mandatory = $true)][string]$Ticket,
-        [string]$PlaceId = ''
-    )
-
-    $launchTime = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $trackerId = '{0}{1}' -f (Get-Random -Minimum 500000 -Maximum 600000), (Get-Random -Minimum 10000 -Maximum 90000)
-
-    if ($PlaceId) {
-        $placeUrl = 'https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestGame&browserTrackerId={0}&placeId={1}&isPlayTogetherGame=false' -f $trackerId, $PlaceId
-        $encoded = [Uri]::EscapeDataString($placeUrl)
-        return ('roblox-player:1+launchmode:play+gameinfo:{0}+launchtime:{1}+placelauncherurl:{2}+browsertrackerid:{3}+robloxLocale:es_es+gameLocale:es_es+LaunchExp:InApp' -f $Ticket, $launchTime, $encoded, $trackerId)
-    }
-
-    return ('roblox-player:1+launchmode:app+gameinfo:{0}+launchtime:{1}+browsertrackerid:{2}+robloxLocale:es_es+gameLocale:es_es+LaunchExp:InApp' -f $Ticket, $launchTime, $trackerId)
-}
-
-# =========================================================== INTERFAZ =======
-
-$script:busy = $false
-
-$script:form = New-Object System.Windows.Forms.Form
-$script:form.Text = 'Roblox Multi-Instancia'
-$script:form.ClientSize = New-Object System.Drawing.Size(660, 632)
-$script:form.StartPosition = 'CenterScreen'
-$script:form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedSingle
-$script:form.MaximizeBox = $false
-$script:form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
-
-$lblTitle = New-Object System.Windows.Forms.Label
-$lblTitle.Text = 'Roblox Multi-Instancia'
-$lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 15, [System.Drawing.FontStyle]::Bold)
-$lblTitle.AutoSize = $true
-$lblTitle.Location = New-Object System.Drawing.Point(16, 10)
-$script:form.Controls.Add($lblTitle)
-
-$lblSub = New-Object System.Windows.Forms.Label
-$lblSub.Text = 'Tus cuentas guardadas y varios clientes de Roblox, con un clic.'
-$lblSub.ForeColor = [System.Drawing.Color]::DimGray
-$lblSub.AutoSize = $true
-$lblSub.Location = New-Object System.Drawing.Point(18, 44)
-$script:form.Controls.Add($lblSub)
-
-$script:btnExit = New-Object System.Windows.Forms.Button
-$script:btnExit.Text = 'Salir'
-$script:btnExit.Location = New-Object System.Drawing.Point(562, 14)
-$script:btnExit.Size = New-Object System.Drawing.Size(80, 28)
-$script:form.Controls.Add($script:btnExit)
-
-$script:tabs = New-Object System.Windows.Forms.TabControl
-$script:tabs.Location = New-Object System.Drawing.Point(14, 72)
-$script:tabs.Size = New-Object System.Drawing.Size(632, 430)
-$script:tabs.Font = New-Object System.Drawing.Font('Segoe UI', 9)
-$script:form.Controls.Add($script:tabs)
-
-# --------------------------------------------------- pestaña de cuentas
-
-$tabAccounts = New-Object System.Windows.Forms.TabPage
-$tabAccounts.Text = 'Cuentas guardadas'
-$tabAccounts.Padding = New-Object System.Windows.Forms.Padding(8)
-$script:tabs.TabPages.Add($tabAccounts)
-
-$script:listAccounts = New-Object System.Windows.Forms.ListView
-$script:listAccounts.Location = New-Object System.Drawing.Point(8, 8)
-$script:listAccounts.Size = New-Object System.Drawing.Size(450, 300)
-$script:listAccounts.View = 'Details'
-$script:listAccounts.CheckBoxes = $true
-$script:listAccounts.FullRowSelect = $true
-$script:listAccounts.MultiSelect = $false
-$script:listAccounts.HideSelection = $false
-$script:listAccounts.HeaderStyle = 'Nonclickable'
-$script:listAccounts.ShowItemToolTips = $true
-[void]$script:listAccounts.Columns.Add('Cuenta', 130)
-[void]$script:listAccounts.Columns.Add('Nombre', 115)
-[void]$script:listAccounts.Columns.Add('Experiencia', 80)
-[void]$script:listAccounts.Columns.Add('Último uso', 105)
-$tabAccounts.Controls.Add($script:listAccounts)
-
-$script:btnAddAccount = New-Object System.Windows.Forms.Button
-$script:btnAddAccount.Text = 'Añadir cuenta'
-$script:btnAddAccount.Location = New-Object System.Drawing.Point(466, 8)
-$script:btnAddAccount.Size = New-Object System.Drawing.Size(138, 32)
-$tabAccounts.Controls.Add($script:btnAddAccount)
-
-$script:btnEditAccount = New-Object System.Windows.Forms.Button
-$script:btnEditAccount.Text = 'Editar'
-$script:btnEditAccount.Location = New-Object System.Drawing.Point(466, 48)
-$script:btnEditAccount.Size = New-Object System.Drawing.Size(138, 32)
-$tabAccounts.Controls.Add($script:btnEditAccount)
-
-$script:btnDeleteAccount = New-Object System.Windows.Forms.Button
-$script:btnDeleteAccount.Text = 'Eliminar'
-$script:btnDeleteAccount.Location = New-Object System.Drawing.Point(466, 88)
-$script:btnDeleteAccount.Size = New-Object System.Drawing.Size(138, 32)
-$tabAccounts.Controls.Add($script:btnDeleteAccount)
-
-$script:btnOpenAccount = New-Object System.Windows.Forms.Button
-$script:btnOpenAccount.Text = 'Abrir cuenta'
-$script:btnOpenAccount.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
-$script:btnOpenAccount.Location = New-Object System.Drawing.Point(466, 132)
-$script:btnOpenAccount.Size = New-Object System.Drawing.Size(138, 40)
-$tabAccounts.Controls.Add($script:btnOpenAccount)
-
-$script:btnOpenChecked = New-Object System.Windows.Forms.Button
-$script:btnOpenChecked.Text = 'Abrir marcadas'
-$script:btnOpenChecked.Location = New-Object System.Drawing.Point(466, 178)
-$script:btnOpenChecked.Size = New-Object System.Drawing.Size(138, 34)
-$tabAccounts.Controls.Add($script:btnOpenChecked)
-
-$script:btnHelp = New-Object System.Windows.Forms.Button
-$script:btnHelp.Text = '¿Cómo añadir una cuenta?'
-$script:btnHelp.Location = New-Object System.Drawing.Point(466, 218)
-$script:btnHelp.Size = New-Object System.Drawing.Size(138, 38)
-$tabAccounts.Controls.Add($script:btnHelp)
-
-$script:chkCloseOthers = New-Object System.Windows.Forms.CheckBox
-$script:chkCloseOthers.Text = 'Cerrar los demás clientes de Roblox antes de abrir'
-$script:chkCloseOthers.AutoSize = $true
-$script:chkCloseOthers.Location = New-Object System.Drawing.Point(8, 316)
-$tabAccounts.Controls.Add($script:chkCloseOthers)
-
-$lblAccountsHint = New-Object System.Windows.Forms.Label
-$lblAccountsHint.Text = 'Marca las casillas de las cuentas que quieras abrir y pulsa "Abrir marcadas". Doble clic abre una sola cuenta. Las cookies se guardan cifradas con tu usuario de Windows.'
-$lblAccountsHint.ForeColor = [System.Drawing.Color]::DimGray
-$lblAccountsHint.Location = New-Object System.Drawing.Point(8, 342)
-$lblAccountsHint.Size = New-Object System.Drawing.Size(600, 40)
-$tabAccounts.Controls.Add($lblAccountsHint)
-
-# ------------------------------------------------ pestaña multi-instancia
-
-$tabMulti = New-Object System.Windows.Forms.TabPage
-$tabMulti.Text = 'Multi-instancia'
-$tabMulti.Padding = New-Object System.Windows.Forms.Padding(8)
-$script:tabs.TabPages.Add($tabMulti)
-
-$lblNum = New-Object System.Windows.Forms.Label
-$lblNum.Text = 'Clientes:'
-$lblNum.AutoSize = $true
-$lblNum.Location = New-Object System.Drawing.Point(20, 24)
-$tabMulti.Controls.Add($lblNum)
-
-$script:numClients = New-Object System.Windows.Forms.NumericUpDown
-$script:numClients.Location = New-Object System.Drawing.Point(92, 21)
-$script:numClients.Size = New-Object System.Drawing.Size(70, 25)
-$script:numClients.Minimum = 1
-$script:numClients.Maximum = 10
-$script:numClients.Value = 2
-$tabMulti.Controls.Add($script:numClients)
-
-$lblPlace = New-Object System.Windows.Forms.Label
-$lblPlace.Text = 'Enlace o ID (opcional):'
-$lblPlace.AutoSize = $true
-$lblPlace.Location = New-Object System.Drawing.Point(20, 62)
-$tabMulti.Controls.Add($lblPlace)
-
-$script:txtPlace = New-Object System.Windows.Forms.TextBox
-$script:txtPlace.Location = New-Object System.Drawing.Point(180, 59)
-$script:txtPlace.Size = New-Object System.Drawing.Size(420, 25)
-$tabMulti.Controls.Add($script:txtPlace)
-
-$script:chkMutex = New-Object System.Windows.Forms.CheckBox
-$script:chkMutex.Text = 'Cerrar el bloqueo de instancia única antes de cada cliente'
-$script:chkMutex.Checked = $true
-$script:chkMutex.AutoSize = $true
-$script:chkMutex.Location = New-Object System.Drawing.Point(18, 98)
-$tabMulti.Controls.Add($script:chkMutex)
-
-$script:btnMultiOpen = New-Object System.Windows.Forms.Button
-$script:btnMultiOpen.Text = 'Abrir clientes'
-$script:btnMultiOpen.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
-$script:btnMultiOpen.Location = New-Object System.Drawing.Point(18, 134)
-$script:btnMultiOpen.Size = New-Object System.Drawing.Size(170, 38)
-$tabMulti.Controls.Add($script:btnMultiOpen)
-
-$script:btnKillMutex = New-Object System.Windows.Forms.Button
-$script:btnKillMutex.Text = 'Cerrar bloqueo'
-$script:btnKillMutex.Location = New-Object System.Drawing.Point(200, 134)
-$script:btnKillMutex.Size = New-Object System.Drawing.Size(150, 38)
-$tabMulti.Controls.Add($script:btnKillMutex)
-
-$lblMultiHint = New-Object System.Windows.Forms.Label
-$lblMultiHint.Text = 'Abre varias ventanas sin cuenta guardada; inicia sesión a mano en cada una. El enlace o ID de experiencia solo se usa si escribes algo.'
-$lblMultiHint.ForeColor = [System.Drawing.Color]::DimGray
-$lblMultiHint.Location = New-Object System.Drawing.Point(20, 190)
-$lblMultiHint.Size = New-Object System.Drawing.Size(570, 60)
-$tabMulti.Controls.Add($lblMultiHint)
-
-# --------------------------------------------------------------- registro
-
-$script:log = New-Object System.Windows.Forms.TextBox
-$script:log.Multiline = $true
-$script:log.ReadOnly = $true
-$script:log.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
-$script:log.BackColor = [System.Drawing.Color]::White
-$script:log.Font = New-Object System.Drawing.Font('Consolas', 8.25)
-$script:log.Location = New-Object System.Drawing.Point(14, 510)
-$script:log.Size = New-Object System.Drawing.Size(632, 86)
-$script:form.Controls.Add($script:log)
-
-$script:lblStatus = New-Object System.Windows.Forms.Label
-$script:lblStatus.Text = 'Roblox abierto: 0 procesos'
-$script:lblStatus.ForeColor = [System.Drawing.Color]::DimGray
-$script:lblStatus.AutoSize = $true
-$script:lblStatus.Location = New-Object System.Drawing.Point(16, 604)
-$script:form.Controls.Add($script:lblStatus)
-
-# ------------------------------------------------------ funciones de la UI
-
-function Get-CheckedAccounts {
-    $result = @()
-    if (-not $script:listAccounts) { return @() }
-    foreach ($item in $script:listAccounts.CheckedItems) {
-        $id = [string]$item.Tag
-        $account = $script:Accounts | Where-Object { [string]$_.Id -eq $id } | Select-Object -First 1
-        if ($account) { $result += $account }
-    }
-    return $result
-}
-
-function Update-Status {
-    $count = Get-RobloxCount
-    $accounts = @($script:Accounts).Count
-    $checked = @(Get-CheckedAccounts).Count
-    $script:lblStatus.Text = ('Roblox abierto: {0} proceso(s)   |   Cuentas guardadas: {1}   |   Marcadas: {2}' -f $count, $accounts, $checked)
-}
-
-function Format-LastUsed {
-    param([string]$Value)
-    if (-not $Value) { return 'Nunca' }
-    try { return ([datetime]$Value).ToString('dd/MM/yyyy HH:mm') }
-    catch { return 'Nunca' }
-}
-
-function Update-AccountButtons {
-    $hasSelection = $script:listAccounts.SelectedItems.Count -gt 0
-    $hasChecked = @(Get-CheckedAccounts).Count -gt 0
-    $enabled = -not $script:busy
-    $script:btnAddAccount.Enabled = $enabled
-    $script:btnOpenAccount.Enabled = $enabled -and $hasSelection
-    $script:btnOpenChecked.Enabled = $enabled -and $hasChecked
-    $script:btnEditAccount.Enabled = $enabled -and $hasSelection
-    $script:btnDeleteAccount.Enabled = $enabled -and $hasSelection
-    $script:btnHelp.Enabled = $enabled
-}
-
-function Set-UiBusy {
-    param([bool]$Busy)
-    $script:busy = $Busy
-    $script:form.UseWaitCursor = $Busy
-    $script:tabs.Enabled = -not $Busy
-    $script:btnExit.Enabled = -not $Busy
-    $script:btnMultiOpen.Enabled = -not $Busy
-    $script:btnKillMutex.Enabled = -not $Busy
-    Update-AccountButtons
-    [System.Windows.Forms.Application]::DoEvents()
-}
-
-function Refresh-AccountList {
-    if (-not $script:listAccounts) { return }
-
-    $selectedId = $null
-    if ($script:listAccounts.SelectedItems.Count -gt 0) {
-        $selectedId = [string]$script:listAccounts.SelectedItems[0].Tag
-    }
-    $checkedIds = @{}
-    foreach ($existingItem in $script:listAccounts.Items) {
-        if ($existingItem.Checked) { $checkedIds[[string]$existingItem.Tag] = $true }
-    }
-
-    $script:listAccounts.BeginUpdate()
-    try {
-        $script:listAccounts.Items.Clear()
-        $sorted = @($script:Accounts | Sort-Object `
-            @{ Expression = { try { if ($_.LastUsed) { [datetime]::Parse($_.LastUsed) } else { [datetime]::MinValue } } catch { [datetime]::MinValue } }; Descending = $true }, `
-            @{ Expression = { $_.Username } })
-
-        foreach ($account in $sorted) {
-            $username = if ($account.Username) { $account.Username } else { '(sin usuario)' }
-            $item = New-Object System.Windows.Forms.ListViewItem([string]$username)
-            [void]$item.SubItems.Add([string]$account.DisplayName)
-            if ($account.Place) { [void]$item.SubItems.Add([string]$account.Place) }
-            else { [void]$item.SubItems.Add('App Roblox') }
-            [void]$item.SubItems.Add((Format-LastUsed $account.LastUsed))
-            $item.Tag = [string]$account.Id
-            if ($checkedIds.ContainsKey([string]$account.Id)) { $item.Checked = $true }
-            [void]$script:listAccounts.Items.Add($item)
-        }
-
-        if ($selectedId) {
-            foreach ($item in $script:listAccounts.Items) {
-                if ([string]$item.Tag -eq $selectedId) {
-                    $item.Selected = $true
-                    $item.Focused = $true
-                    break
-                }
-            }
-        }
-    }
-    finally {
-        $script:listAccounts.EndUpdate()
-    }
-
-    Update-AccountButtons
-    Update-Status
-}
-
-function Show-Message {
-    param(
-        [Parameter(Mandatory = $true)][string]$Text,
-        [string]$Title = 'Roblox Multi-Instancia',
-        [System.Windows.Forms.MessageBoxButtons]$Buttons = [System.Windows.Forms.MessageBoxButtons]::OK,
-        [System.Windows.Forms.MessageBoxIcon]$Icon = [System.Windows.Forms.MessageBoxIcon]::Information,
-        [System.Windows.Forms.IWin32Window]$Owner = $script:form
-    )
-    return [System.Windows.Forms.MessageBox]::Show($Owner, $Text, $Title, $Buttons, $Icon)
-}
-
-function Show-AccountHelp {
-    $text = @'
-Cómo añadir una cuenta
-
-1. En tu navegador, inicia sesión en https://www.roblox.com con la cuenta que quieras guardar.
-2. Instala una extensión para ver cookies, por ejemplo "Cookie-Editor" (Chrome, Edge o Firefox).
-3. Estando en roblox.com, abre la extensión y busca la cookie llamada .ROBLOSECURITY.
-4. Copia su valor completo (empieza por _|WARNING... o por una cadena larga) y pégalo en el campo Cookie.
-5. Pulsa Guardar. La app comprobará la cookie y mostrará tu usuario.
-
-Importante:
-- La cookie es como una contraseña: quien la tenga puede entrar en tu cuenta. No la compartas con nadie.
-- Se guarda cifrada con tu usuario de Windows; en otro PC u otro usuario no se puede descifrar.
-- Si cambias la contraseña o cierras la sesión en roblox.com, la cookie caduca y tendrás que volver a añadirla.
-- Usa solo cuentas propias.
-'@
-    Show-Message -Text $text -Title 'Cómo añadir una cuenta' | Out-Null
-}
-
-# ====================================================== ACCIONES ===========
-
-function Show-AccountDialog {
-    param([object]$Existing)
-
-    $isEdit = $null -ne $Existing
-
-    $dlg = New-Object System.Windows.Forms.Form
-    if ($isEdit) { $dlg.Text = 'Editar cuenta' } else { $dlg.Text = 'Añadir cuenta' }
-    $dlg.ClientSize = New-Object System.Drawing.Size(540, 352)
-    $dlg.StartPosition = 'CenterParent'
-    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
-    $dlg.MaximizeBox = $false
-    $dlg.MinimizeBox = $false
-    $dlg.ShowInTaskbar = $false
-    $dlg.Font = New-Object System.Drawing.Font('Segoe UI', 9)
-
-    $lblAlias = New-Object System.Windows.Forms.Label
-    $lblAlias.Text = 'Nombre para la lista (opcional):'
-    $lblAlias.AutoSize = $true
-    $lblAlias.Location = New-Object System.Drawing.Point(15, 12)
-    $dlg.Controls.Add($lblAlias)
-
-    $txtAlias = New-Object System.Windows.Forms.TextBox
-    $txtAlias.Location = New-Object System.Drawing.Point(15, 31)
-    $txtAlias.Size = New-Object System.Drawing.Size(300, 25)
-    if ($isEdit) { $txtAlias.Text = [string]$Existing.DisplayName }
-    $dlg.Controls.Add($txtAlias)
-
-    $lblCookie = New-Object System.Windows.Forms.Label
-    if ($isEdit) { $lblCookie.Text = 'Cookie .ROBLOSECURITY (vacío = conservar la actual):' }
-    else { $lblCookie.Text = 'Cookie .ROBLOSECURITY:' }
-    $lblCookie.AutoSize = $true
-    $lblCookie.Location = New-Object System.Drawing.Point(15, 66)
-    $dlg.Controls.Add($lblCookie)
-
-    $txtCookie = New-Object System.Windows.Forms.TextBox
-    $txtCookie.Location = New-Object System.Drawing.Point(15, 85)
-    $txtCookie.Size = New-Object System.Drawing.Size(510, 25)
-    $txtCookie.UseSystemPasswordChar = $true
-    $dlg.Controls.Add($txtCookie)
-
-    $btnSite = New-Object System.Windows.Forms.Button
-    $btnSite.Text = 'Abrir roblox.com'
-    $btnSite.Location = New-Object System.Drawing.Point(15, 118)
-    $btnSite.Size = New-Object System.Drawing.Size(110, 25)
-    $dlg.Controls.Add($btnSite)
-
-    $btnPaste = New-Object System.Windows.Forms.Button
-    $btnPaste.Text = 'Pegar'
-    $btnPaste.Location = New-Object System.Drawing.Point(133, 118)
-    $btnPaste.Size = New-Object System.Drawing.Size(75, 25)
-    $dlg.Controls.Add($btnPaste)
-
-    $chkShow = New-Object System.Windows.Forms.CheckBox
-    $chkShow.Text = 'Mostrar cookie'
-    $chkShow.AutoSize = $true
-    $chkShow.Location = New-Object System.Drawing.Point(220, 122)
-    $dlg.Controls.Add($chkShow)
-
-    $lblCookieInfo = New-Object System.Windows.Forms.Label
-    $lblCookieInfo.Text = 'Inicia sesión en roblox.com y copia la cookie con una extensión como Cookie-Editor. No compartas esa cookie.'
-    $lblCookieInfo.ForeColor = [System.Drawing.Color]::DimGray
-    $lblCookieInfo.Location = New-Object System.Drawing.Point(15, 150)
-    $lblCookieInfo.Size = New-Object System.Drawing.Size(510, 34)
-    $dlg.Controls.Add($lblCookieInfo)
-
-    $lblPlace = New-Object System.Windows.Forms.Label
-    $lblPlace.Text = 'Experiencia (opcional, ID o enlace):'
-    $lblPlace.AutoSize = $true
-    $lblPlace.Location = New-Object System.Drawing.Point(15, 190)
-    $dlg.Controls.Add($lblPlace)
-
-    $txtPlace = New-Object System.Windows.Forms.TextBox
-    $txtPlace.Location = New-Object System.Drawing.Point(15, 209)
-    $txtPlace.Size = New-Object System.Drawing.Size(300, 25)
-    if ($isEdit) { $txtPlace.Text = [string]$Existing.Place }
-    $dlg.Controls.Add($txtPlace)
-
-    $lblPlaceHint = New-Object System.Windows.Forms.Label
-    $lblPlaceHint.Text = 'Vacío = abrir la app de Roblox.'
-    $lblPlaceHint.ForeColor = [System.Drawing.Color]::DimGray
-    $lblPlaceHint.AutoSize = $true
-    $lblPlaceHint.Location = New-Object System.Drawing.Point(325, 213)
-    $dlg.Controls.Add($lblPlaceHint)
-
-    $lblStatus = New-Object System.Windows.Forms.Label
-    $lblStatus.Text = ''
-    $lblStatus.ForeColor = [System.Drawing.Color]::DimGray
-    $lblStatus.Location = New-Object System.Drawing.Point(15, 244)
-    $lblStatus.Size = New-Object System.Drawing.Size(510, 40)
-    $dlg.Controls.Add($lblStatus)
-
-    $btnSave = New-Object System.Windows.Forms.Button
-    $btnSave.Text = 'Guardar'
-    $btnSave.Location = New-Object System.Drawing.Point(320, 302)
-    $btnSave.Size = New-Object System.Drawing.Size(100, 32)
-    $dlg.Controls.Add($btnSave)
-
-    $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Text = 'Cancelar'
-    $btnCancel.Location = New-Object System.Drawing.Point(430, 302)
-    $btnCancel.Size = New-Object System.Drawing.Size(95, 32)
-    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $dlg.Controls.Add($btnCancel)
-    $dlg.CancelButton = $btnCancel
-
-    $btnSite.Add_Click({
-        try { Start-Process 'https://www.roblox.com/login' | Out-Null } catch { }
-    })
-
-    $btnPaste.Add_Click({
-        try {
-            if ([System.Windows.Forms.Clipboard]::ContainsText()) {
-                $txtCookie.Text = [System.Windows.Forms.Clipboard]::GetText().Trim()
-                $txtCookie.SelectionStart = 0
-                $txtCookie.ScrollToCaret()
-            }
-        }
-        catch { }
-    }.GetNewClosure())
-
-    $chkShow.Add_CheckedChanged({
-        $txtCookie.UseSystemPasswordChar = -not $chkShow.Checked
-    }.GetNewClosure())
-
-    $btnSave.Add_Click({
-        $btnSave.Enabled = $false
-        try {
-            $alias = $txtAlias.Text.Trim()
-            $newCookie = Normalize-Cookie $txtCookie.Text
-            $placeText = $txtPlace.Text.Trim()
-            $placeId = ''
-
-            if ($placeText) {
-                $placeId = Get-PlaceIdFromText $placeText
-                if (-not $placeId) {
-                    $lblStatus.Text = ''
-                    Show-Message -Text 'No reconozco esa experiencia. Escribe el ID (por ejemplo 1818) o el enlace del juego.' -Title 'Experiencia no válida' -Icon ([System.Windows.Forms.MessageBoxIcon]::Warning) -Owner $dlg | Out-Null
-                    return
-                }
-            }
-
-            if (-not $isEdit -and -not $newCookie) {
-                $lblStatus.Text = 'Pega la cookie .ROBLOSECURITY de la cuenta.'
-                return
-            }
-
-            $username = ''
-            $displayName = ''
-            $userId = 0
-            $cookieProtected = ''
-
-            if ($newCookie) {
-                $lblStatus.Text = 'Comprobando la cookie con Roblox...'
-                $dlg.Refresh()
-                [System.Windows.Forms.Application]::DoEvents()
-
-                $user = $null
-                try {
-                    $user = Get-RobloxUserInfo -Cookie $newCookie
-                }
-                catch {
-                    $lblStatus.Text = ''
-                    $answer = Show-Message -Text ("No se pudo validar la cookie:`r`n`r`n" + $_.Exception.Message + "`r`n`r`n¿Guardarla de todos modos?") -Title 'Cookie no validada' -Buttons ([System.Windows.Forms.MessageBoxButtons]::YesNo) -Icon ([System.Windows.Forms.MessageBoxIcon]::Warning) -Owner $dlg
-                    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-                }
-
-                if ($user) {
-                    $username = $user.Name
-                    $userId = [long]$user.Id
-                    if ($alias) { $displayName = $alias }
-                    elseif ($user.DisplayName) { $displayName = $user.DisplayName }
-                    else { $displayName = $user.Name }
-                }
-                elseif ($isEdit) {
-                    $username = [string]$Existing.Username
-                    $userId = [long]$Existing.UserId
-                    if ($alias) { $displayName = $alias }
-                    elseif ($Existing.DisplayName) { $displayName = [string]$Existing.DisplayName }
-                    else { $displayName = [string]$Existing.Username }
-                }
-                elseif ($alias) {
-                    $username = $alias
-                    $displayName = $alias
-                }
-
-                $cookieProtected = Protect-Cookie $newCookie
-            }
-            elseif ($isEdit) {
-                $username = [string]$Existing.Username
-                $userId = [long]$Existing.UserId
-                if ($alias) { $displayName = $alias }
-                elseif ($Existing.DisplayName) { $displayName = [string]$Existing.DisplayName }
-                else { $displayName = [string]$Existing.Username }
-                $cookieProtected = [string]$Existing.CookieProtected
-            }
-
-            if (-not $username -and $alias) { $username = $alias }
-            if (-not $username) { $username = 'Cuenta' }
-            if (-not $displayName) { $displayName = $username }
-
-            if ($isEdit) {
-                $id = [string]$Existing.Id
-                $added = [string]$Existing.Added
-                $lastUsed = [string]$Existing.LastUsed
-            }
-            else {
-                $id = [guid]::NewGuid().ToString('N')
-                $added = (Get-Date).ToString('o')
-                $lastUsed = ''
-            }
-
-            $dlg.Tag = [pscustomobject]@{
-                Id              = $id
-                Username        = $username
-                DisplayName     = $displayName
-                UserId          = $userId
-                CookieProtected = $cookieProtected
-                Place           = $placeId
-                Added           = $added
-                LastUsed        = $lastUsed
-            }
-
-            $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
-            $dlg.Close()
-        }
-        catch {
-            $lblStatus.Text = ''
-            Show-Message -Text ('Error: ' + $_.Exception.Message) -Title 'Cuenta' -Icon ([System.Windows.Forms.MessageBoxIcon]::Error) -Owner $dlg | Out-Null
-        }
-        finally {
-            if ($dlg -and -not $dlg.IsDisposed) { $btnSave.Enabled = $true }
-        }
-    }.GetNewClosure())
-
-    $result = $dlg.ShowDialog($script:form)
-    $accountResult = $dlg.Tag
-    $dlg.Dispose()
-
-    if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $accountResult) {
-        return $accountResult
-    }
-    return $null
-}
-
-function Save-AccountResult {
-    param([object]$Result)
-    if ($null -eq $Result) { return }
-
-    $existing = $script:Accounts | Where-Object { [string]$_.Id -eq [string]$Result.Id } | Select-Object -First 1
-
-    if (-not $existing) {
-        $existing = $script:Accounts | Where-Object {
-            ($Result.UserId -gt 0 -and [long]$_.UserId -eq [long]$Result.UserId) -or
-            (($Result.UserId -le 0 -or [long]$_.UserId -le 0) -and $Result.Username -and $_.Username -ieq $Result.Username)
-        } | Select-Object -First 1
-    }
-
-    if ($existing) {
-        $existing.Username = $Result.Username
-        $existing.DisplayName = $Result.DisplayName
-        $existing.UserId = $Result.UserId
-        $existing.CookieProtected = $Result.CookieProtected
-        $existing.Place = $Result.Place
-        Write-Log ('Cuenta actualizada: ' + $Result.Username)
-    }
-    else {
-        $script:Accounts += $Result
-        Write-Log ('Cuenta añadida: ' + $Result.Username)
-    }
-
-    Save-Store
-    Refresh-AccountList
-}
-
-function Get-SelectedAccount {
-    if ($script:listAccounts.SelectedItems.Count -eq 0) { return $null }
-    $id = [string]$script:listAccounts.SelectedItems[0].Tag
-    return ($script:Accounts | Where-Object { [string]$_.Id -eq $id } | Select-Object -First 1)
-}
-
-$script:btnAddAccount.Add_Click({
-    if ($script:busy) { return }
-    try {
-        $result = Show-AccountDialog -Existing $null
-        if ($result) { Save-AccountResult -Result $result }
-    }
-    catch {
-        Write-Log ('Error al añadir la cuenta: ' + $_.Exception.Message)
-        Show-Message -Text ('No se pudo añadir la cuenta: ' + $_.Exception.Message) -Title 'Cuenta' -Icon ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
-    }
-})
-
-$script:btnEditAccount.Add_Click({
-    if ($script:busy) { return }
-    $selected = Get-SelectedAccount
-    if (-not $selected) { return }
-    try {
-        $result = Show-AccountDialog -Existing $selected
-        if ($result) { Save-AccountResult -Result $result }
-    }
-    catch {
-        Write-Log ('Error al editar la cuenta: ' + $_.Exception.Message)
-        Show-Message -Text ('No se pudo editar la cuenta: ' + $_.Exception.Message) -Title 'Cuenta' -Icon ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
-    }
-})
-
-$script:btnDeleteAccount.Add_Click({
-    if ($script:busy) { return }
-    $selected = Get-SelectedAccount
-    if (-not $selected) { return }
-    $answer = Show-Message -Text ('¿Eliminar la cuenta "' + $selected.Username + '" de la lista? La cookie se borrará de este PC.') -Title 'Eliminar cuenta' -Buttons ([System.Windows.Forms.MessageBoxButtons]::YesNo) -Icon ([System.Windows.Forms.MessageBoxIcon]::Warning)
-    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-    $script:Accounts = @($script:Accounts | Where-Object { [string]$_.Id -ne [string]$selected.Id })
-    Save-Store
-    Refresh-AccountList
-    Write-Log ('Cuenta eliminada: ' + $selected.Username)
-})
-
-$script:btnHelp.Add_Click({ Show-AccountHelp })
-
-# ================================================= APERTURA ===============
-
-function Open-RobloxAccount {
-    param([object]$Account)
-    if ($script:busy -or $null -eq $Account) { return }
-
-    Set-UiBusy $true
-    try {
-        $cookie = ''
-        try {
-            $cookie = Unprotect-Cookie ([string]$Account.CookieProtected)
-        }
-        catch {
-            throw 'No se pudo descifrar la cookie guardada. Edita la cuenta y vuelve a pegar la cookie.'
-        }
-        if (-not $cookie) {
-            throw 'Esta cuenta no tiene una cookie guardada. Edita la cuenta y añádela.'
-        }
-
-        $exe = Get-RobloxExe
-        if (-not $exe) {
-            Write-Log 'Aviso: no encontré RobloxPlayerBeta.exe; se usará el protocolo de Roblox.'
-        }
-
-        $placeId = ''
-        if ($Account.Place) {
-            $placeId = Get-PlaceIdFromText ([string]$Account.Place)
-            if (-not $placeId) {
-                throw 'La experiencia guardada no es válida. Edita la cuenta y corrígela.'
-            }
-        }
-
-        Write-Log ('Obteniendo ticket para {0}...' -f $Account.Username)
-        $ticket = Get-RobloxAuthTicket -Cookie $cookie
-
-        if ($script:chkCloseOthers.Checked) {
-            Write-Log 'Cerrando los clientes de Roblox abiertos...'
-            $closed = Close-AllRobloxClients
-            if ($closed -gt 0) { Write-Log ('  -> cerrados {0} proceso(s).' -f $closed) }
-            else { Write-Log '  -> no había clientes abiertos.' }
-        }
-        else {
-            $handles = Close-SingletonMutex
-            if ($handles -gt 0) { Write-Log ('Bloqueo de instancia liberado ({0} handle(s)).' -f $handles) }
-        }
-
-        $uri = New-RobloxLaunchUri -Ticket $ticket -PlaceId $placeId
-        $beforePids = @(Get-Process -Name 'RobloxPlayerBeta' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
-
-        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $startInfo.FileName = $uri
-        $startInfo.UseShellExecute = $true
-        [void][System.Diagnostics.Process]::Start($startInfo)
-
-        if ($placeId) {
-            Write-Log ('Lanzado cliente para {0} en la experiencia {1}.' -f $Account.Username, $placeId)
-        }
-        else {
-            Write-Log ('Lanzado cliente para {0} (app de Roblox).' -f $Account.Username)
-        }
-        Write-Log 'Esperando a que arranque el cliente...'
-
-        $deadline = (Get-Date).AddSeconds(25)
-        $newProcess = $false
-        while ((Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 500
-            [System.Windows.Forms.Application]::DoEvents()
-            $new = @(Get-Process -Name 'RobloxPlayerBeta' -ErrorAction SilentlyContinue | Where-Object { $beforePids -notcontains $_.Id })
-            if ($new.Count -gt 0) { $newProcess = $true; break }
-        }
-
-        if ($newProcess) { Write-Log 'Cliente iniciado.' }
-        else { Write-Log 'No detecté el proceso, pero el lanzamiento se envió. Revisa las ventanas de Roblox.' }
-
-        $Account.LastUsed = (Get-Date).ToString('o')
-        Save-Store
-        Refresh-AccountList
-    }
-    catch {
-        Write-Log ('Error al abrir la cuenta: ' + $_.Exception.Message)
-        Show-Message -Text $_.Exception.Message -Title 'No se pudo abrir la cuenta' -Icon ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-    }
-    finally {
-        Set-UiBusy $false
-        Update-Status
-    }
-}
-
-function Open-RobloxAccounts {
-    param([object[]]$AccountsToOpen)
-
-    $list = @($AccountsToOpen)
-    if ($script:busy -or $list.Count -eq 0) { return }
-
-    Set-UiBusy $true
-    try {
-        $prepared = @()
-        foreach ($account in $list) {
-            $cookie = ''
-            try {
-                $cookie = Unprotect-Cookie ([string]$account.CookieProtected)
-            }
-            catch {
-                throw ('No se pudo descifrar la cookie de {0}. Edita esa cuenta y vuelve a pegar la cookie.' -f $account.Username)
-            }
-            if (-not $cookie) {
-                throw ('La cuenta {0} no tiene una cookie guardada.' -f $account.Username)
-            }
-
-            $placeId = ''
-            if ($account.Place) {
-                $placeId = Get-PlaceIdFromText ([string]$account.Place)
-                if (-not $placeId) {
-                    throw ('La experiencia guardada de {0} no es válida. Edita esa cuenta y corrígela.' -f $account.Username)
-                }
-            }
-
-            $prepared += [pscustomobject]@{
-                Account = $account
-                Cookie  = $cookie
-                PlaceId = $placeId
-            }
-        }
-
-        if ($script:chkCloseOthers.Checked) {
-            Write-Log 'Cerrando los clientes de Roblox abiertos...'
-            $closed = Close-AllRobloxClients
-            if ($closed -gt 0) { Write-Log ('  -> cerrados {0} proceso(s).' -f $closed) }
-            else { Write-Log '  -> no había clientes abiertos.' }
-        }
-
-        $launched = 0
-        $errors = @()
-        foreach ($item in $prepared) {
-            try {
-                Write-Log ('Obteniendo ticket para {0}...' -f $item.Account.Username)
-                $ticket = Get-RobloxAuthTicket -Cookie $item.Cookie
-                $uri = New-RobloxLaunchUri -Ticket $ticket -PlaceId $item.PlaceId
-
-                if ($launched -gt 0 -or -not $script:chkCloseOthers.Checked) {
-                    $handles = Close-SingletonMutex
-                    if ($handles -gt 0) { Write-Log ('Bloqueo de instancia liberado ({0} handle(s)).' -f $handles) }
-                }
-
-                $beforePids = @(Get-Process -Name 'RobloxPlayerBeta' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
-                $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-                $startInfo.FileName = $uri
-                $startInfo.UseShellExecute = $true
-                [void][System.Diagnostics.Process]::Start($startInfo)
-
-                Write-Log ('Lanzado cliente para {0}...' -f $item.Account.Username)
-                $deadline = (Get-Date).AddSeconds(20)
-                $newProcess = $false
-                while ((Get-Date) -lt $deadline) {
-                    Start-Sleep -Milliseconds 500
-                    [System.Windows.Forms.Application]::DoEvents()
-                    $new = @(Get-Process -Name 'RobloxPlayerBeta' -ErrorAction SilentlyContinue | Where-Object { $beforePids -notcontains $_.Id })
-                    if ($new.Count -gt 0) { $newProcess = $true; break }
-                }
-                if ($newProcess) { Write-Log '  -> cliente iniciado.' }
-                else { Write-Log '  -> no detecté el proceso; revisa las ventanas de Roblox.' }
-
-                $item.Account.LastUsed = (Get-Date).ToString('o')
-                $launched++
-            }
-            catch {
-                $errors += ('{0}: {1}' -f $item.Account.Username, $_.Exception.Message)
-                Write-Log ('Error con {0}: {1}' -f $item.Account.Username, $_.Exception.Message)
-            }
-        }
-
-        Save-Store
-        Refresh-AccountList
-        Write-Log ('Listo: {0} cuenta(s) abierta(s).' -f $launched)
-
-        if ($errors.Count -gt 0) {
-            $detail = ("Se abrieron {0} de {1} cuentas.`r`n`r`nNo se pudieron abrir:`r`n{2}" -f $launched, $prepared.Count, ($errors -join "`r`n"))
-            Show-Message -Text $detail -Title 'Algunas cuentas no se abrieron' -Icon ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-        }
-    }
-    catch {
-        Write-Log ('Error al abrir las cuentas marcadas: ' + $_.Exception.Message)
-        Show-Message -Text $_.Exception.Message -Title 'No se pudieron abrir las cuentas' -Icon ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-    }
-    finally {
-        Set-UiBusy $false
-        Update-Status
-    }
-}
-
-function Open-SelectedAccount {
-    if ($script:busy) { return }
-    $selected = Get-SelectedAccount
-    if ($selected) { Open-RobloxAccount -Account $selected }
-}
-
-function Open-CheckedAccounts {
-    if ($script:busy) { return }
-    $checked = @(Get-CheckedAccounts)
-    if ($checked.Count -eq 0) {
-        Write-Log 'Marca al menos una cuenta con su casilla para abrirla.'
+# -------------------------------------------------------------- dispatch
+
+function Invoke-ApiRequest {
+    param($Context)
+    $path = $Context.Request.Url.AbsolutePath
+    $method = $Context.Request.HttpMethod
+
+    $script:HadHeartbeat = $true
+    $script:LastHeartbeat = Get-Date
+    $script:CloseAt = $null
+
+    if (-not (Test-ApiToken -Context $Context)) {
+        Send-ApiError -Context $Context -Message 'Sesión no válida. Abre la app desde el acceso directo.' -Status 401 -Code 'unauthorized'
         return
     }
-    Open-RobloxAccounts -AccountsToOpen $checked
+
+    if ($method -eq 'GET' -and $path -eq '/api/state') {
+        Send-Json -Context $Context -Data (Get-StatePayload)
+        return
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/close') {
+        Send-NoContent -Context $Context
+        $script:CloseAt = (Get-Date).AddSeconds(7)
+        return
+    }
+
+    $body = $null
+    if ($method -eq 'POST' -or $method -eq 'PUT') {
+        $body = Read-JsonBody -Context $Context
+    }
+
+    if ($method -eq 'POST' -and $path -eq '/api/accounts') {
+        Invoke-AccountCreate -Context $Context -Body $body
+        return
+    }
+    if ($method -eq 'POST' -and $path -eq '/api/accounts/open') {
+        Invoke-OpenAccounts -Context $Context -Body $body
+        return
+    }
+    if ($method -eq 'POST' -and $path -match '^/api/accounts/([^/]+)/open$') {
+        Invoke-OpenAccounts -Context $Context -Body $body -SingleId $Matches[1]
+        return
+    }
+    if ($method -eq 'PUT' -and $path -match '^/api/accounts/([^/]+)$') {
+        Invoke-AccountUpdate -Context $Context -Id $Matches[1] -Body $body
+        return
+    }
+    if ($method -eq 'DELETE' -and $path -match '^/api/accounts/([^/]+)$') {
+        Invoke-AccountDelete -Context $Context -Id $Matches[1]
+        return
+    }
+    if ($method -eq 'POST' -and $path -eq '/api/multi') {
+        Invoke-OpenMulti -Context $Context -Body $body
+        return
+    }
+    if ($method -eq 'POST' -and $path -eq '/api/mutex') {
+        Invoke-MutexRelease -Context $Context
+        return
+    }
+    if ($method -eq 'POST' -and $path -eq '/api/settings') {
+        Invoke-SetSettings -Context $Context -Body $body
+        return
+    }
+    if ($method -eq 'POST' -and $path -eq '/api/logs/clear') {
+        Invoke-ClearLogs -Context $Context
+        return
+    }
+    if ($method -eq 'POST' -and $path -eq '/api/data-folder') {
+        Invoke-DataFolder -Context $Context
+        return
+    }
+    if ($method -eq 'POST' -and $path -eq '/api/quit') {
+        Invoke-Quit -Context $Context
+        return
+    }
+
+    Send-ApiError -Context $Context -Message 'Ruta no encontrada.' -Status 404 -Code 'not_found'
 }
 
-$script:btnOpenAccount.Add_Click({ Open-SelectedAccount })
-$script:btnOpenChecked.Add_Click({ Open-CheckedAccounts })
-$script:listAccounts.Add_DoubleClick({ Open-SelectedAccount })
-$script:listAccounts.Add_SelectedIndexChanged({ Update-AccountButtons })
-$script:listAccounts.Add_ItemChecked({
-    Update-AccountButtons
-    Update-Status
-})
-$script:listAccounts.Add_KeyDown({
-    param($sender, $eventArgs)
-    if ($eventArgs.KeyCode -eq [System.Windows.Forms.Keys]::Enter) { Open-SelectedAccount }
-})
+function Invoke-StaticRequest {
+    param($Context)
+    if ($Context.Request.HttpMethod -ne 'GET') {
+        Send-Bytes -Context $Context -Bytes ([System.Text.Encoding]::UTF8.GetBytes('Método no permitido')) -ContentType 'text/plain; charset=utf-8' -Status 405
+        return
+    }
 
-$script:chkCloseOthers.Add_CheckedChanged({
-    $script:CloseOthers = [bool]$script:chkCloseOthers.Checked
-    Save-Store
-})
+    $path = $Context.Request.Url.AbsolutePath
+    if ($path -eq '/' -or $path -eq '/index.html') {
+        $file = Join-Path $script:UiDir 'index.html'
+        $type = 'text/html; charset=utf-8'
+    }
+    elseif ($path -eq '/styles.css') {
+        $file = Join-Path $script:UiDir 'styles.css'
+        $type = 'text/css; charset=utf-8'
+    }
+    elseif ($path -eq '/app.js') {
+        $file = Join-Path $script:UiDir 'app.js'
+        $type = 'application/javascript; charset=utf-8'
+    }
+    elseif ($path -eq '/favicon.svg') {
+        $file = Join-Path $script:UiDir 'favicon.svg'
+        $type = 'image/svg+xml'
+    }
+    else {
+        Send-Bytes -Context $Context -Bytes ([System.Text.Encoding]::UTF8.GetBytes('No encontrado')) -ContentType 'text/plain; charset=utf-8' -Status 404
+        return
+    }
 
-$script:btnMultiOpen.Add_Click({
-    if ($script:busy) { return }
-    Set-UiBusy $true
+    if (-not (Test-Path -LiteralPath $file)) {
+        Send-Bytes -Context $Context -Bytes ([System.Text.Encoding]::UTF8.GetBytes('Falta el archivo de la interfaz: ' + $file)) -ContentType 'text/plain; charset=utf-8' -Status 500
+        return
+    }
+
     try {
-        $total = [int]$script:numClients.Value
-        $place = $script:txtPlace.Text.Trim()
-        $exe = Get-RobloxExe
-
-        if (-not $place -and -not $exe) {
-            Write-Log 'No encuentro RobloxPlayerBeta.exe. Abre Roblox una vez para que se instale.'
-            return
-        }
-
-        $target = $null
-        if ($place) {
-            $placeId = Get-PlaceIdFromText $place
-            if ($placeId) {
-                $target = 'roblox://experiences/start?placeId=' + $placeId
-            }
-            elseif ($place -match '^roblox(-player)?:') {
-                $target = $place
-            }
-            elseif ($place -match '^https?://') {
-                $target = $place
-            }
-            else {
-                Write-Log ('Enlace no reconocido, se ignorará: ' + $place)
-            }
-        }
-
-        Write-Log ('Abriendo {0} cliente(s)...' -f $total)
-        if ($exe) { Write-Log ('Cliente: ' + $exe) }
-
-        for ($i = 1; $i -le $total; $i++) {
-            if ($script:chkMutex.Checked) {
-                $closed = Close-SingletonMutex
-                if ($closed -gt 0) { Write-Log ('  -> bloqueo liberado ({0}).' -f $closed) }
-            }
-
-            $before = Get-RobloxCount
-            try {
-                if ($target) { Start-Process -FilePath $target | Out-Null }
-                else { Start-Process -FilePath $exe -ArgumentList '--app' | Out-Null }
-            }
-            catch {
-                Write-Log '  -> no se pudo lanzar con el enlace, abriendo la app de Roblox.'
-                try { Start-Process -FilePath $exe -ArgumentList '--app' | Out-Null }
-                catch {
-                    Write-Log ('  -> error: ' + $_.Exception.Message)
-                    continue
-                }
-            }
-
-            $deadline = (Get-Date).AddSeconds(10)
-            while ((Get-Date) -lt $deadline) {
-                Start-Sleep -Milliseconds 400
-                [System.Windows.Forms.Application]::DoEvents()
-                if ((Get-RobloxCount) -gt $before) {
-                    Start-Sleep -Milliseconds 1200
-                    if ($script:chkMutex.Checked) { Close-SingletonMutex | Out-Null }
-                    break
-                }
-            }
-
-            Write-Log ('  -> instancia {0} lanzada.' -f $i)
-            Update-Status
-        }
-
-        Write-Log 'Listo. Inicia sesión en cada ventana con la cuenta que quieras.'
+        $bytes = [System.IO.File]::ReadAllBytes($file)
+        Send-Bytes -Context $Context -Bytes $bytes -ContentType $type
     }
     catch {
-        Write-Log ('Error: ' + $_.Exception.Message)
+        Send-Bytes -Context $Context -Bytes ([System.Text.Encoding]::UTF8.GetBytes('No se pudo leer la interfaz.')) -ContentType 'text/plain; charset=utf-8' -Status 500
+    }
+}
+
+function Invoke-Request {
+    param($Context)
+    try {
+        $path = $Context.Request.Url.AbsolutePath
+        if ($path -like '/api/*') {
+            Invoke-ApiRequest -Context $Context
+        }
+        else {
+            Invoke-StaticRequest -Context $Context
+        }
+    }
+    catch {
+        Add-UiLog ('Error interno: ' + $_.Exception.Message) 'error'
+        try {
+            Send-ApiError -Context $Context -Message ('Error interno: ' + $_.Exception.Message) -Status 500
+        }
+        catch { }
     }
     finally {
-        Set-UiBusy $false
-        Update-Status
+        try { $Context.Response.Close() } catch { }
     }
-})
+}
 
-$script:btnKillMutex.Add_Click({
-    if ($script:busy) { return }
+# ---------------------------------------------------------- ventana / app
+
+function Start-AppWindow {
+    if ($script:NoBrowser) {
+        Add-UiLog ('Interfaz disponible en {0}' -f $script:AppUrl)
+        return
+    }
+
+    $candidates = @(
+        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
+        (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\Application\msedge.exe'),
+        (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe')
+    )
+
+    $browser = $null
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            $browser = $candidate
+            break
+        }
+    }
+
+    if (-not $browser) {
+        try {
+            Start-Process -FilePath $script:AppUrl | Out-Null
+            Add-UiLog 'Abriendo la interfaz en el navegador predeterminado...'
+        }
+        catch {
+            Add-UiLog ('No se pudo abrir el navegador. Abre esta dirección a mano: {0}' -f $script:AppUrl) 'warn'
+        }
+        return
+    }
+
+    $profileDir = Join-Path $script:StoreDir 'browser-profile'
+    $argLine = '--app="{0}" --user-data-dir="{1}" --no-first-run --no-default-browser-check --disable-background-mode --window-size=1280,860' -f $script:AppUrl, $profileDir
+
     try {
-        $closed = Close-SingletonMutex
-        if ($closed -gt 0) { Write-Log ('Bloqueo cerrado ({0} handle(s)).' -f $closed) }
-        else { Write-Log 'No había ningún bloqueo activo.' }
+        $proc = Start-Process -FilePath $browser -ArgumentList $argLine -PassThru
+        $script:BrowserProc = $proc
+        $script:BrowserPid = $proc.Id
+        $name = [System.IO.Path]::GetFileNameWithoutExtension($browser)
+        Add-UiLog ('Interfaz abierta en {0} (modo app).' -f $name) 'success'
     }
     catch {
-        Write-Log ('Error al cerrar el bloqueo: ' + $_.Exception.Message)
+        try {
+            Start-Process -FilePath $script:AppUrl | Out-Null
+            Add-UiLog 'No se pudo abrir en modo app; usando el navegador predeterminado.' 'warn'
+        }
+        catch {
+            Add-UiLog ('Abre esta dirección en el navegador: {0}' -f $script:AppUrl) 'warn'
+        }
     }
-    Update-Status
-})
+}
 
-$script:btnExit.Add_Click({ $script:form.Close() })
-
-$script:timer = New-Object System.Windows.Forms.Timer
-$script:timer.Interval = 2000
-$script:timer.Add_Tick({ Update-Status })
-$script:timer.Start()
-
-$script:form.Add_FormClosed({
-    if ($script:timer) {
-        $script:timer.Stop()
-        $script:timer.Dispose()
+function Stop-AppWindow {
+    if ($script:BrowserPid -gt 0) {
+        try {
+            $proc = Get-Process -Id $script:BrowserPid -ErrorAction SilentlyContinue
+            if ($proc) { Stop-Process -Id $script:BrowserPid -Force -ErrorAction SilentlyContinue }
+        }
+        catch { }
     }
-})
+}
 
-# --------------------------------------------------------------- arranque
+function Stop-WorkerNow {
+    if ($script:WorkerProc -and -not $script:WorkerProc.HasExited) {
+        try { Stop-Process -Id $script:WorkerProc.Id -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    try { if ($script:WorkerProc) { $script:WorkerProc.Dispose() } } catch { }
+    $script:WorkerProc = $null
+    try { if ($script:WorkerJobPath) { Remove-Item -LiteralPath $script:WorkerJobPath -Force -ErrorAction SilentlyContinue } } catch { }
+    try { if ($script:WorkerProgressPath) { Remove-Item -LiteralPath $script:WorkerProgressPath -Force -ErrorAction SilentlyContinue } } catch { }
+    $script:WorkerJobPath = ''
+    $script:WorkerProgressPath = ''
+    $script:Busy = $false
+    $script:Operation = ''
+}
+
+function Remove-OldJobs {
+    $jobsDir = Join-Path $script:StoreDir 'jobs'
+    if (-not (Test-Path -LiteralPath $jobsDir)) { return }
+    try {
+        $limit = (Get-Date).AddDays(-2)
+        Get-ChildItem -LiteralPath $jobsDir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -lt $limit } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
+    catch { }
+}
+
+# ---------------------------------------------------------------- arranque
+
+if (-not (Test-Path -LiteralPath (Join-Path $script:UiDir 'index.html'))) {
+    Show-Fatal 'No encuentro la carpeta "ui". Descomprime el proyecto completo y vuelve a intentarlo.'
+}
 
 Initialize-Store
-$script:chkCloseOthers.Checked = [bool]$script:CloseOthers
-Refresh-AccountList
+$script:RobloxExe = Get-RobloxExe
+Remove-OldJobs
 
-$exe = Get-RobloxExe
-if ($exe) { Write-Log ('Roblox detectado: ' + $exe) }
-else { Write-Log 'Aviso: no encontré RobloxPlayerBeta.exe todavía.' }
+Add-UiLog ('Servidor local listo en {0}' -f $script:BaseUrl)
+if ($script:DryRun) { Add-UiLog 'Modo de prueba activo: no se abrirán clientes reales.' 'warn' }
 
-if (@($script:Accounts).Count -eq 0) {
-    Write-Log 'No hay cuentas guardadas. Pulsa "Añadir cuenta" para guardar la primera.'
+if ($script:RobloxExe) {
+    Add-UiLog ('Roblox detectado: {0}' -f $script:RobloxExe) 'success'
 }
 else {
-    Write-Log ('Cuentas guardadas: {0}.' -f @($script:Accounts).Count)
+    Add-UiLog 'Aviso: todavía no encuentro RobloxPlayerBeta.exe. Abre Roblox una vez para instalarlo.' 'warn'
 }
-Write-Log 'Marca las casillas para abrir varias cuentas; doble clic abre una sola.'
 
-[void]$script:form.ShowDialog()
+$accountTotal = @($script:Accounts).Count
+if ($accountTotal -eq 0) {
+    Add-UiLog 'No hay cuentas guardadas. Añade la primera con el botón "Añadir cuenta".'
+}
+else {
+    Add-UiLog ('Cuentas guardadas: {0}.' -f $accountTotal) 'success'
+}
 
+Start-AppWindow
 
+$script:LastExeCheck = Get-Date
+$task = $listener.GetContextAsync()
+$exitCode = 0
+
+try {
+    while (-not $script:Shutdown) {
+        $ready = $false
+        try {
+            $ready = $task.Wait(250)
+        }
+        catch {
+            $ready = $false
+        }
+
+        if ($ready) {
+            $context = $null
+            try { $context = $task.Result } catch { $context = $null }
+            if ($context) {
+                Invoke-Request -Context $context
+            }
+            if (-not $script:Shutdown) {
+                $task = $listener.GetContextAsync()
+            }
+        }
+
+        Update-BackgroundJob
+
+        if (-not $script:RobloxExe -and ((Get-Date) - $script:LastExeCheck).TotalSeconds -gt 20) {
+            $script:LastExeCheck = Get-Date
+            $script:RobloxExe = Get-RobloxExe
+            if ($script:RobloxExe) { Add-UiLog ('Roblox detectado: {0}' -f $script:RobloxExe) 'success' }
+        }
+
+        if ($script:HadHeartbeat) {
+            if ($script:CloseAt -and (Get-Date) -gt $script:CloseAt) {
+                Add-UiLog 'La ventana de la app se cerró. Deteniendo el servidor...'
+                break
+            }
+            if (((Get-Date) - $script:LastHeartbeat).TotalSeconds -gt 300) {
+                Add-UiLog 'La interfaz lleva 5 minutos sin responder. Deteniendo el servidor...' 'warn'
+                break
+            }
+        }
+        elseif (((Get-Date) - $script:StartedAt).TotalSeconds -gt 180) {
+            Add-UiLog 'La interfaz no llegó a abrirse. Deteniendo el servidor...' 'warn'
+            break
+        }
+    }
+}
+catch {
+    Add-UiLog ('Error del servidor: ' + $_.Exception.Message) 'error'
+    $exitCode = 1
+}
+finally {
+    if ($script:Busy) { Stop-WorkerNow }
+    try { $listener.Stop() } catch { }
+    try { $listener.Close() } catch { }
+    if ($script:ExplicitQuit) { Stop-AppWindow }
+    Remove-OldJobs
+    if ($script:ConsoleMode) { Write-Host 'Servidor detenido.' }
+}
+
+exit $exitCode
 
